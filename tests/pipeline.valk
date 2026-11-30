@@ -80,7 +80,21 @@ test "Pipeline: released results are reused" {
     assert(second.next_row() && second.col_int(0) == 1 && second.col_string(1) == "row 1")
     assert(second.next_row() && second.col_int(0) == 2)
     assert(!second.next_row())
+    // Releasing the same result twice must not pool it twice for concurrent queries
     second.release()
+    second.release()
+    let c1 = co pipeline.query(find, .{ "count" => 2 })
+    let c2 = co pipeline.query(find, .{ "count" => 3 })
+    let r1 = await c1 ! { assert(false) return }
+    let r2 = await c2 ! { assert(false) return }
+    assert(r1 != r2)
+    let n1: uint = 0
+    while r1.next_row() : n1++
+    let n2: uint = 0
+    while r2.next_row() : n2++
+    assert(n1 == 2 && n2 == 3)
+    r1.release()
+    r2.release()
     pipeline.close()
 }
 
@@ -93,9 +107,14 @@ test "Pipeline: start takes values in order without a map" {
     let pipeline = postgres.Pipeline.new(con) ! { println(E.message) assert(false) return }
 
     let note: ?String = null
-    let made = pipeline.start(insert).arg(7).arg("seven").arg(3.5).arg(true).arg(note).run() ! { println(E.message) assert(false) return }
+    let made_query = pipeline.start(insert).arg(7).arg("seven").arg(3.5).arg(true).arg(note)
+    let made = made_query.run() ! { println(E.message) assert(false) return }
     assert(made.next_row() && made.col_int(0) == 7)
     made.release()
+    // Calling run() again on the same PipelineQuery fails cleanly instead of pooling twice
+    let double_run = false
+    made_query.run() ! { double_run = E is .error }
+    assert(double_run)
 
     // The same row as the map form reads it
     let by_pos = pipeline.start(find).arg(7).run() ! { assert(false) return }

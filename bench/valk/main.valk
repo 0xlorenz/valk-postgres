@@ -89,7 +89,7 @@ fn main(args: Array[String]) {
         db.bind("id", 0)
         db.query("SELECT id, name, score, created FROM bench_users WHERE id > :id") !!
         while db.next_row() !! {
-            checksum += db.col_int(0).to(uint) + db.col_string(1).length + db.col_int(2).to(uint) + db.col_view(3).length
+            checksum += db.col_int(0).to(uint) + db.col_string(1).length + db.col_int(2).to(uint) + db.col_string(3).length
             fetched++
         }
     }

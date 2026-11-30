@@ -55,7 +55,7 @@ db.commit() ! panic("Error: %{E.message}")
 db.query("SELECT id, name FROM users") ! panic("Error: %{E.message}")
 while db.next_row() ! panic("Error: %{E.message}") {
     let id = db.col_int(0)
-    let name = db.col_string(1) // or db.col_view(1) for a &[u8] that lives until the next row
+    let name = db.col_string(1)
 }
 ```
 

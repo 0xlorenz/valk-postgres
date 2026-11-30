@@ -141,7 +141,7 @@ db.exec("INSERT INTO users (name) VALUES (:name)", .{ "name" => "Ada" }) ! panic
     + fn clear_binds() void
     // Closes the connection. Further calls throw `closed`.
     + fn close() void
-    // Returns whether column `index` arrived in binary format. A prepared query that runs again receives integers, floats, bools, dates and timestamps in binary form; `col_view` then holds those bytes instead of text.
+    // Returns whether column `index` arrived in binary format. A prepared query that runs again receives integers, floats, bools, dates and timestamps in binary form, decoded transparently by the `col_*` methods.
     + fn col_binary(index: uint) bool
     // Returns column `index` as a bool: true for `t`, `true`, `yes`, `on` and numbers other than 0.
     + fn col_bool(index: uint) bool
@@ -163,8 +163,6 @@ db.exec("INSERT INTO users (name) VALUES (:name)", .{ "name" => "Ada" }) ! panic
     + fn col_type(index: uint) uint
     // Returns column `index` as a `Value`, typed by the column type like `fetch_row` does.
     + fn col_value(index: uint) Value
-    // Returns the bytes of column `index` as a view into the receive buffer, empty for NULL. The view is valid until the next row is read. See `col_binary`.
-    + fn col_view(index: uint) &[u8]
     // Runs `COMMIT`.
     + fn commit() void !Error
     // Runs a `COPY ... FROM STDIN` statement and sends it everything `data` reads, such as a CSV file. Returns the number of rows copied.
@@ -263,8 +261,8 @@ Closes the connection. Further calls throw `closed`.
 #### col_binary
 
 Returns whether column `index` arrived in binary format. A prepared query that runs
-again receives integers, floats, bools, dates and timestamps in binary form;
-`col_view` then holds those bytes instead of text.
+again receives integers, floats, bools, dates and timestamps in binary form, decoded
+transparently by the `col_*` methods.
 
 #### col_bool
 
@@ -305,11 +303,6 @@ Returns the type oid of column `index` (`pg_type.oid`), or 0 when there is no su
 #### col_value
 
 Returns column `index` as a `Value`, typed by the column type like `fetch_row` does.
-
-#### col_view
-
-Returns the bytes of column `index` as a view into the receive buffer, empty for NULL.
-The view is valid until the next row is read. See `col_binary`.
 
 #### commit
 
@@ -683,7 +676,7 @@ Throws `error` when the number of values does not match the placeholders.
     // The number of rows the command changed, or a `SELECT` found.
     ~ affected_rows: uint
 
-    // Returns whether column `index` arrived in binary; `col_view` then returns the raw value.
+    // Returns whether column `index` arrived in binary format.
     + fn col_binary(index: uint) bool
     // Returns column `index` as a bool.
     + fn col_bool(index: uint) bool
@@ -699,11 +692,9 @@ Throws `error` when the number of values does not match the placeholders.
     + fn col_string(index: uint) String
     // Returns the Postgres type OID of column `index`.
     + fn col_type(index: uint) uint
-    // Returns the bytes of column `index` as a view, empty for NULL. It is valid while the result lives.
-    + fn col_view(index: uint) &[u8]
     // Moves to the next row; false after the last one. Its columns are read with `col_*`.
     + fn next_row() bool
-    // Gives the result back to its pipeline, which reuses it and its buffers for a later query. Optional: a result that is never released is freed like any other object. The result and every view of its columns must not be used afterwards.
+    // Gives the result back to its pipeline, which reuses it and its buffers for a later query. Optional: a result that is never released is freed like any other object. The result must not be used afterwards; calling `release` again has no effect.
     + fn release() void
 }
 ```
@@ -719,7 +710,7 @@ The number of rows the command changed, or a `SELECT` found.
 
 #### col_binary
 
-Returns whether column `index` arrived in binary; `col_view` then returns the raw value.
+Returns whether column `index` arrived in binary format.
 
 #### col_bool
 
@@ -750,11 +741,6 @@ Returns column `index` as a new string, "" for NULL.
 
 Returns the Postgres type OID of column `index`.
 
-#### col_view
-
-Returns the bytes of column `index` as a view, empty for NULL. It is valid while the
-result lives.
-
 #### next_row
 
 Moves to the next row; false after the last one. Its columns are read with `col_*`.
@@ -763,7 +749,7 @@ Moves to the next row; false after the last one. Its columns are read with `col_
 
 Gives the result back to its pipeline, which reuses it and its buffers for a later
 query. Optional: a result that is never released is freed like any other object. The
-result and every view of its columns must not be used afterwards.
+result must not be used afterwards; calling `release` again has no effect.
 
 ```js
 // One pipelined connection inside a `PipelinePool`, together with its prepared statements.

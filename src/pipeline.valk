@@ -77,6 +77,7 @@ use valk.sync
         let q = reused ?? PipelineQuery { pipeline: this, statement: statement }
         if q.statement != statement : q.statement = statement
         q.count = 0
+        q.ran = false
         let payload = q.payload
         payload.clear()
         // Unnamed portal, the statement, all parameters as text
@@ -261,6 +262,7 @@ use valk.sync
     // The Bind message so far
     payload: ByteBuffer (.new(128))
     count: uint (0)
+    ran: bool (false)
 
     /// Adds the value of the next placeholder: an integer, float, bool, `String`, null for a
     /// nullable type, or anything `postgres.convert` takes. Returns the query, for chaining.
@@ -301,6 +303,8 @@ use valk.sync
     ///
     /// Throws `error` when the number of values does not match the placeholders.
     + fn run() PipelineResult !Error {
+        if this.ran : throw .error("The query was already run", "", "", "", "")
+        this.ran = true
         let pipeline = this.pipeline
         let statement = this.statement
         let count = this.count
@@ -352,10 +356,14 @@ use valk.sync
 
     /// Gives the result back to its pipeline, which reuses it and its buffers for a later
     /// query. Optional: a result that is never released is freed like any other object. The
-    /// result and every view of its columns must not be used afterwards.
+    /// result must not be used afterwards; calling `release` again has no effect.
     + fn release() {
         if !this.done : return
+        this.done = false
         this.rows.clear()
+        this.col_offsets.clear()
+        this.col_lengths.clear()
+        this.read_pos = 0
         this.pipeline.idle_results.append(this)
     }
 
@@ -433,38 +441,36 @@ use valk.sync
     + fn col_is_null(index: uint) bool {
         return (this.col_lengths.get(index) !? uint.$max) == uint.$max
     }
-    /// Returns whether column `index` arrived in binary; `col_view` then returns the raw value.
+    /// Returns whether column `index` arrived in binary format.
     + fn col_binary(index: uint) bool {
         return (this.formats.get(index) !? FORMAT_TEXT) == FORMAT_BINARY
     }
-    /// Returns the bytes of column `index` as a view, empty for NULL. It is valid while the
-    /// result lives.
-    + fn col_view(index: uint) &[u8] {
+    - fn col_raw(index: uint) &[u8] {
         let len = this.col_lengths.get(index) !? uint.$max
         if len == uint.$max : return this.rows.view(0, 0)
         return this.rows.view(this.col_offsets.get(index) !? 0, len)
     }
     /// Returns column `index` as a new string, "" for NULL.
     + fn col_string(index: uint) String {
-        if this.col_binary(index) && !this.col_is_null(index) : return binary_string(this.col_view(index), this.col_type(index))
-        return this.col_view(index).to_string()
+        if this.col_binary(index) && !this.col_is_null(index) : return binary_string(this.col_raw(index), this.col_type(index))
+        return this.col_raw(index).to_string()
     }
     /// Returns column `index` as an integer, 0 for NULL or text that is not a number. A
     /// binary timestamp gives its microseconds since 2000-01-01 UTC.
     + fn col_int(index: uint) int {
-        if this.col_binary(index) : return binary_int(this.col_view(index), this.col_type(index))
-        let v = this.col_view(index)
+        if this.col_binary(index) : return binary_int(this.col_raw(index), this.col_type(index))
+        let v = this.col_raw(index)
         return v.to_int() ! return (v.to_float() !? 0).to(int)
     }
     /// Returns column `index` as a float, 0 for NULL or text that is not a number.
     + fn col_float(index: uint) float {
-        if this.col_binary(index) : return binary_float(this.col_view(index), this.col_type(index))
-        return this.col_view(index).to_float() !? 0
+        if this.col_binary(index) : return binary_float(this.col_raw(index), this.col_type(index))
+        return this.col_raw(index).to_float() !? 0
     }
     /// Returns column `index` as a bool.
     + fn col_bool(index: uint) bool {
-        if this.col_binary(index) : return binary_bool(this.col_view(index), this.col_type(index))
-        let v = this.col_view(index)
+        if this.col_binary(index) : return binary_bool(this.col_raw(index), this.col_type(index))
+        let v = this.col_raw(index)
         if v.length == 0 : return false
         let c = v[0]
         return c == 't' || c == 'T' || c == 'y' || c == 'Y' || (c >= '1' && c <= '9')

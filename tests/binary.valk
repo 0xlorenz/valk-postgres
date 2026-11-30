@@ -93,8 +93,8 @@ test "Binary result format" {
             c++
         }
         if i == 1 {
-            assert(con.col_view(2).length == 4)
-            assert(con.col_view(3).length == 8)
+            assert(con.col_binary(2))
+            assert(con.col_binary(3))
             assert(con.col_string(6) == "t")
             assert(con.col_float(5) == -2.25)
             assert(con.col_float(4) == 1.5)
