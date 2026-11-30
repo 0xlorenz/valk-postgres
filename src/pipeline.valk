@@ -1,4 +1,5 @@
 use valk.sync
+use valk.mem
 
 /// Runs prepared statements for many coroutines of one thread over one connection, without
 /// waiting for each result before sending the next query.
@@ -199,6 +200,74 @@ use valk.sync
                 this.read_waker.wait()
                 continue
             }
+            if !con.debug {
+                // Fast path: drain complete messages already buffered in `con.data_in`
+                // without per-row ByteReader / slice view overhead
+                let buf = con.data_in
+                let buf_len = buf.length
+                let offset = con.read_offset
+                if offset + 5 <= buf_len {
+                    @unsafe
+                    let in_data = buf.data
+                    let rows = result.rows
+                    let completed = false
+                    while offset + 5 <= buf_len {
+                        let mtype = @ptrv(in_data, u8, offset)
+                        if mtype == 'D' {
+                            let mlen = read_be32_ptr(in_data, offset + 1)
+                            if mlen < 4 || buf_len - offset < mlen + 1 : break
+                            let payload_len = mlen - 4
+                            rows.reserve(4 + payload_len)
+                            let dst = rows.data.@offset(rows.length)
+                            @ptrv(dst, u32) = payload_len.to(u32)
+                            if payload_len > 0 : mem.copy_bytes(in_data.@offset(offset + 5), dst.@offset(4), payload_len)
+                            rows.skip(4 + payload_len)
+                            offset += 1 + mlen
+                        } else if mtype == '2' {
+                            let mlen = read_be32_ptr(in_data, offset + 1)
+                            if mlen < 4 || buf_len - offset < mlen + 1 : break
+                            offset += 1 + mlen
+                        } else if mtype == 'C' {
+                            let mlen = read_be32_ptr(in_data, offset + 1)
+                            if mlen < 4 || buf_len - offset < mlen + 1 : break
+                            let pstart = offset + 5
+                            let end = pstart + (mlen - 4)
+                            if end > pstart && @ptrv(in_data, u8, end - 1) == 0 : end--
+                            let num_start = end
+                            while num_start > pstart && @ptrv(in_data, u8, num_start - 1) != ' ' : num_start--
+                            let affected: uint = 0
+                            let k = num_start
+                            let ok = k < end
+                            while k < end {
+                                let ch = @ptrv(in_data, u8, k)
+                                if ch < '0' || ch > '9' {
+                                    ok = false
+                                    break
+                                }
+                                affected = affected * 10 + (ch - '0').to(uint)
+                                k++
+                            }
+                            result.affected_rows = ok ? affected : 0
+                            offset += 1 + mlen
+                        } else if mtype == 'Z' {
+                            let mlen = read_be32_ptr(in_data, offset + 1)
+                            if mlen != 5 || buf_len - offset < 6 : break
+                            con.set_ready(@ptrv(in_data, u8, offset + 5))
+                            offset += 6
+                            con.read_offset = offset
+                            this.pending.pop_front() _
+                            result.done = true
+                            result.waker.wake()
+                            completed = true
+                            break
+                        } else {
+                            break
+                        }
+                    }
+                    if completed : continue
+                    con.read_offset = offset
+                }
+            }
             con.recv() ! {
                 this.fail("Failed to read from the server")
                 return
@@ -390,22 +459,32 @@ use valk.sync
     }
 
     fn add_row(payload: local &[u8]) {
-        this.rows.write_u32_be(payload.length.to(u32))
-        this.rows.write(payload)
+        @unsafe
+        let plen = payload.length
+        this.rows.reserve(4 + plen)
+        let dst = this.rows.data.@offset(this.rows.length)
+        @ptrv(dst, u32) = plen.to(u32)
+        if plen > 0 : mem.copy_bytes(payload.data, dst.@offset(4), plen)
+        this.rows.skip(4 + plen)
     }
 
     /// Moves to the next row; false after the last one. Its columns are read with `col_*`.
     + fn next_row() bool {
+        @unsafe
         let rows = this.rows
+        let total = rows.length
         let pos = this.read_pos
-        if pos + 4 > rows.length : return false
-        let data = rows.view(0, rows.length)
-        let len = be_uint(data.view(pos, 4), 4)
+        if pos + 4 > total : return false
+        let base = rows.data
+        let len = @ptrv(base.@offset(pos), u32).to(uint)
         let start = pos + 4
-        this.read_pos = start + len
+        if len > total - start : return false
+        let row_end = start + len
+        this.read_pos = row_end
+        if len < 2 : return false
+        let count = read_be16_ptr(base, start)
         let offsets = this.col_offsets
         let lengths = this.col_lengths
-        let count = be_uint(data.view(start, 2), 2)
         // Rows of a result have the same columns: the entries are overwritten in place
         if offsets.length != count {
             offsets.clear()
@@ -415,18 +494,28 @@ use valk.sync
                 lengths.append(0)
             }
         }
+        let off_p = offsets.items()
+        let len_p = lengths.items()
         let at = start + 2
         let i: uint = 0
         while i < count {
-            let col_len = be_uint(data.view(at, 4), 4)
+            if at + 4 > row_end {
+                @ptrv(off_p, uint, i) = 0
+                @ptrv(len_p, uint, i) = uint.$max
+                i++
+                continue
+            }
+            let col_len = read_be32_ptr(base, at)
             at += 4
             if col_len == u32.$max {
-                offsets.set(i, 0) _
-                lengths.set(i, uint.$max) _
+                @ptrv(off_p, uint, i) = 0
+                @ptrv(len_p, uint, i) = uint.$max
             } else {
-                offsets.set(i, at) _
-                lengths.set(i, col_len) _
-                at += col_len
+                let avail = row_end - at
+                let safe_len = col_len > avail ? avail : col_len
+                @ptrv(off_p, uint, i) = at
+                @ptrv(len_p, uint, i) = safe_len
+                at += safe_len
             }
             i++
         }
@@ -450,15 +539,64 @@ use valk.sync
         if len == uint.$max : return this.rows.view(0, 0)
         return this.rows.view(this.col_offsets.get(index) !? 0, len)
     }
+    /// Appends the text value of column `index` to `out` and returns the bytes written
+    /// (0 for NULL). Copies out of the internal buffer, so `out` owns the bytes independently.
+    + fn col_write(index: uint, out: ByteBuffer) uint {
+        @unsafe
+        let lengths = this.col_lengths
+        if index >= lengths.length : return 0
+        let len = @ptrv(lengths.items(), uint, index)
+        if len == uint.$max || len == 0 : return 0
+        let formats = this.formats
+        if index < formats.length && @ptrv(formats.items(), u8, index) == FORMAT_BINARY {
+            let s = binary_string(this.col_raw(index), this.col_type(index))
+            out.write(s)
+            return s.bytes
+        }
+        let off = @ptrv(this.col_offsets.items(), uint, index)
+        out.reserve(len)
+        mem.copy_bytes(this.rows.data.@offset(off), out.data.@offset(out.length), len)
+        out.skip(len)
+        return len
+    }
     /// Returns column `index` as a new string, "" for NULL.
     + fn col_string(index: uint) String {
-        if this.col_binary(index) && !this.col_is_null(index) : return binary_string(this.col_raw(index), this.col_type(index))
-        return this.col_raw(index).to_string()
+        @unsafe
+        let lengths = this.col_lengths
+        if index >= lengths.length : return ""
+        let len = @ptrv(lengths.items(), uint, index)
+        if len == uint.$max || len == 0 : return ""
+        let formats = this.formats
+        if index < formats.length && @ptrv(formats.items(), u8, index) == FORMAT_BINARY {
+            return binary_string(this.col_raw(index), this.col_type(index))
+        }
+        let off = @ptrv(this.col_offsets.items(), uint, index)
+        return String.copy_from_ptr(this.rows.data.@offset(off), len)
     }
     /// Returns column `index` as an integer, 0 for NULL or text that is not a number. A
     /// binary timestamp gives its microseconds since 2000-01-01 UTC.
     + fn col_int(index: uint) int {
-        if this.col_binary(index) : return binary_int(this.col_raw(index), this.col_type(index))
+        @unsafe
+        let lengths = this.col_lengths
+        if index >= lengths.length : return 0
+        let len = @ptrv(lengths.items(), uint, index)
+        if len == uint.$max : return 0
+        let off = @ptrv(this.col_offsets.items(), uint, index)
+        let formats = this.formats
+        if index < formats.length && @ptrv(formats.items(), u8, index) == FORMAT_BINARY {
+            let types = this.statement.column_types
+            let oid = index < types.length ? @ptrv(types.items(), uint, index) : 0
+            if oid == OID_INT4 && len == 4 {
+                let v = read_be32_ptr(this.rows.data, off).to(int)
+                return v >= 2147483648 ? v - 4294967296 : v
+            }
+            if oid == OID_INT8 && len == 8 {
+                let hi = read_be32_ptr(this.rows.data, off)
+                let lo = read_be32_ptr(this.rows.data, off + 4)
+                return i64_from_bits((hi << 32) | lo)
+            }
+            return binary_int(this.col_raw(index), oid)
+        }
         let v = this.col_raw(index)
         return v.to_int() ! return (v.to_float() !? 0).to(int)
     }
@@ -469,10 +607,20 @@ use valk.sync
     }
     /// Returns column `index` as a bool.
     + fn col_bool(index: uint) bool {
-        if this.col_binary(index) : return binary_bool(this.col_raw(index), this.col_type(index))
-        let v = this.col_raw(index)
-        if v.length == 0 : return false
-        let c = v[0]
+        @unsafe
+        let lengths = this.col_lengths
+        if index >= lengths.length : return false
+        let len = @ptrv(lengths.items(), uint, index)
+        if len == uint.$max || len == 0 : return false
+        let off = @ptrv(this.col_offsets.items(), uint, index)
+        let formats = this.formats
+        if index < formats.length && @ptrv(formats.items(), u8, index) == FORMAT_BINARY {
+            let types = this.statement.column_types
+            let oid = index < types.length ? @ptrv(types.items(), uint, index) : 0
+            if oid == OID_BOOL : return @ptrv(this.rows.data, u8, off) == 1
+            return binary_bool(this.col_raw(index), oid)
+        }
+        let c = @ptrv(this.rows.data, u8, off)
         return c == 't' || c == 'T' || c == 'y' || c == 'Y' || (c >= '1' && c <= '9')
     }
     /// Returns the Postgres type OID of column `index`.

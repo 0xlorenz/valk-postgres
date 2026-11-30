@@ -51,6 +51,19 @@ fn be_uint(field: local &[u8], bytes: uint) uint {
     return v
 }
 
+fn read_be16_ptr(p: ptr, off: uint) uint $inline {
+    @unsafe
+    return (@ptrv(p, u8, off).to(uint) << 8) | @ptrv(p, u8, off + 1).to(uint)
+}
+
+fn read_be32_ptr(p: ptr, off: uint) uint $inline {
+    @unsafe
+    return (@ptrv(p, u8, off).to(uint) << 24)
+        | (@ptrv(p, u8, off + 1).to(uint) << 16)
+        | (@ptrv(p, u8, off + 2).to(uint) << 8)
+        | @ptrv(p, u8, off + 3).to(uint)
+}
+
 fn i64_from_bits(v: uint) int {
     if v > (u64.$max >> 1) : return -((u64.$max - v).to(int)) - 1
     return v.to(int)

@@ -63,6 +63,20 @@ extend Connection {
         if len == uint.$max : return this.reader.source.view(0, 0)
         return this.reader.source.view(this.col_offsets.get(index) !? 0, len)
     }
+    /// Appends the text value of column `index` to `out` and returns the bytes written
+    /// (0 for NULL). Copies out of the receive buffer, so `out` owns the bytes independently.
+    + fn col_write(index: uint, out: ByteBuffer) uint {
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max || len == 0 : return 0
+        if this.col_binary(index) {
+            let s = binary_string(this.col_raw(index), this.col_type(index))
+            out.write(s)
+            return s.bytes
+        }
+        let v = this.col_raw(index)
+        out.write(v)
+        return v.length
+    }
     /// Returns column `index` as a new string, "" for NULL.
     + fn col_string(index: uint) String {
         if this.col_binary(index) && !this.col_is_null(index) : return binary_string(this.col_raw(index), this.col_type(index))

@@ -272,6 +272,12 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         this.fetching = false
     }
 
+    fn set_ready(status: u8) $inline {
+        this.transaction_status = status
+        this.in_progress = false
+        this.fetching = false
+    }
+
     // Reads the next message into `reader`. Asynchronous messages (notices, notifications,
     // parameter changes) are handled here and never returned.
     fn recv() !Error {

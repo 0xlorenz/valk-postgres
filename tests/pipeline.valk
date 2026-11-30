@@ -88,13 +88,23 @@ test "Pipeline: released results are reused" {
     let r1 = await c1 ! { assert(false) return }
     let r2 = await c2 ! { assert(false) return }
     assert(r1 != r2)
+    let buf1 = ByteBuffer.new(32)
     let n1: uint = 0
-    while r1.next_row() : n1++
+    while r1.next_row() {
+        n1++
+        if n1 > 1 : buf1.write_byte(',')
+        r1.col_write(1, buf1)
+    }
     let n2: uint = 0
     while r2.next_row() : n2++
     assert(n1 == 2 && n2 == 3)
+    assert(buf1 == "row 1,row 2")
     r1.release()
     r2.release()
+    // After release + reuse, bytes written via col_write remain intact
+    let r3 = pipeline.query(find, .{ "count" => 5 }) ! { assert(false) return }
+    assert(buf1 == "row 1,row 2")
+    r3.release()
     pipeline.close()
 }
 

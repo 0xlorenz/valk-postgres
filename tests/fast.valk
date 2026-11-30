@@ -27,6 +27,8 @@ test "Fast row api" {
         if rows == 1 {
             assert(con.col_int(0) == 1)
             assert(con.col_string(name_col) == "a")
+            let cw = ByteBuffer.new(16)
+            assert(con.col_write(name_col, cw) == 1 && cw == "a")
             assert(con.col_float(2) == 1.5)
             assert(con.col_bool(3))
             assert(!con.col_is_null(1))

@@ -163,6 +163,8 @@ db.exec("INSERT INTO users (name) VALUES (:name)", .{ "name" => "Ada" }) ! panic
     + fn col_type(index: uint) uint
     // Returns column `index` as a `Value`, typed by the column type like `fetch_row` does.
     + fn col_value(index: uint) Value
+    // Appends the text value of column `index` to `out` and returns the bytes written (0 for NULL). Copies out of the receive buffer, so `out` owns the bytes independently.
+    + fn col_write(index: uint, out: ByteBuffer) uint
     // Runs `COMMIT`.
     + fn commit() void !Error
     // Runs a `COPY ... FROM STDIN` statement and sends it everything `data` reads, such as a CSV file. Returns the number of rows copied.
@@ -303,6 +305,11 @@ Returns the type oid of column `index` (`pg_type.oid`), or 0 when there is no su
 #### col_value
 
 Returns column `index` as a `Value`, typed by the column type like `fetch_row` does.
+
+#### col_write
+
+Appends the text value of column `index` to `out` and returns the bytes written
+(0 for NULL). Copies out of the receive buffer, so `out` owns the bytes independently.
 
 #### commit
 
@@ -692,6 +699,8 @@ Throws `error` when the number of values does not match the placeholders.
     + fn col_string(index: uint) String
     // Returns the Postgres type OID of column `index`.
     + fn col_type(index: uint) uint
+    // Appends the text value of column `index` to `out` and returns the bytes written (0 for NULL). Copies out of the internal buffer, so `out` owns the bytes independently.
+    + fn col_write(index: uint, out: ByteBuffer) uint
     // Moves to the next row; false after the last one. Its columns are read with `col_*`.
     + fn next_row() bool
     // Gives the result back to its pipeline, which reuses it and its buffers for a later query. Optional: a result that is never released is freed like any other object. The result must not be used afterwards; calling `release` again has no effect.
@@ -740,6 +749,11 @@ Returns column `index` as a new string, "" for NULL.
 #### col_type
 
 Returns the Postgres type OID of column `index`.
+
+#### col_write
+
+Appends the text value of column `index` to `out` and returns the bytes written
+(0 for NULL). Copies out of the internal buffer, so `out` owns the bytes independently.
 
 #### next_row
 
