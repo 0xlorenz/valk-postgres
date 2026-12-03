@@ -1,0 +1,842 @@
+use postgres
+use sql
+use valk.io
+use valk.time
+
+// Custom io.Writer (not a ByteBuffer) to test col_write_into non-ByteBuffer path
+class CountingWriter is io.Writer {
+    + buf: ByteBuffer (.new())
+    + writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        this.buf.write(data)
+        return data.length
+    }
+}
+
+test "parse_url and ConnectOptions" {
+    // Valid URL with percent-encoding, query params, and localhost preserved
+    let opts = postgres.parse_url(
+        "postgresql://my%20user:p%40ss%3A1@localhost:5439/my%20db?sslmode=verify-ca&sslrootcert=/tmp/ca.pem&sslcert=/tmp/c.crt&sslkey=/tmp/c.key&sslpassword=s3cr3t&channel_binding=require&connect_timeout=7&application_name=valk_app&statement_cache_size=0&max_message_size=1048576&options=-c%20search_path%3Dpublic"
+    ) ! { println(E.message) assert(false) return }
+    assert(opts.host == "localhost") // NOT rewritten to 127.0.0.1
+    assert(opts.port == 5439)
+    assert(opts.user == "my user")
+    assert(opts.password == "p@ss:1")
+    assert((opts.db ?? "") == "my db")
+    assert(opts.ssl.mode == postgres.SslMode.verify_ca)
+    assert((opts.ssl.ca_file ?? "") == "/tmp/ca.pem")
+    assert((opts.ssl.certificate_file ?? "") == "/tmp/c.crt")
+    assert((opts.ssl.private_key_file ?? "") == "/tmp/c.key")
+    assert(opts.ssl.key_password == "s3cr3t")
+    assert(opts.channel_binding == postgres.ChannelBinding.require)
+    assert(opts.connect_timeout_ms == 7000)
+    assert(opts.application_name == "valk_app")
+    assert(opts.statement_cache_size == 0)
+    assert(opts.max_message_size == 1048576)
+    let extra = opts.parameters
+    assert(isset(extra))
+    if isset(extra) : assert((extra.get("options") !? "") == "-c search_path=public")
+
+    // IPv6 literal and ?host= Unix socket override + connect_timeout_ms
+    let ipv6 = postgres.parse_url("postgres://test:root@[::1]:5432/app?connect_timeout_ms=1234") ! { assert(false) return }
+    assert(ipv6.host == "::1")
+    assert(ipv6.connect_timeout_ms == 1234)
+
+    let unix = postgres.parse_url("postgres://test@/?host=/var/run/postgresql&dbname=mydb") ! { assert(false) return }
+    assert(unix.host == "/var/run/postgresql")
+    assert((unix.db ?? "") == "mydb")
+
+    // Invalid schemes, sslmode, channel_binding, port are rejected
+    let bad_scheme = false
+    postgres.parse_url("http://127.0.0.1:5432/db") ! { bad_scheme = E is .connect }
+    assert(bad_scheme)
+
+    let bad_ssl = false
+    postgres.parse_url("postgres://127.0.0.1:5432/db?sslmode=bogus") ! { bad_ssl = E is .connect }
+    assert(bad_ssl)
+
+    let bad_cb = false
+    postgres.parse_url("postgres://127.0.0.1:5432/db?channel_binding=bogus") ! { bad_cb = E is .connect }
+    assert(bad_cb)
+
+    let bad_port = false
+    postgres.parse_url("postgres://127.0.0.1:5432/db?port=70000") ! { bad_port = E is .connect }
+    assert(bad_port)
+
+    // Live connect_options with application_name, custom startup parameters, and on_notice
+    let notices = Array[postgres.Notice]{}
+    let con = postgres.connect_options(postgres.ConnectOptions {
+        host: "127.0.0.1"
+        port: 5432
+        user: "test"
+        password: "root"
+        db: "valk_postgres_tests"
+        ssl: postgres.SslOptions { mode: postgres.SslMode.disable }
+        application_name: "valk-pg-test-suite"
+        parameters: .{ "TimeZone" => "UTC", "statement_timeout" => "15000" }
+        statement_cache_size: 0
+        on_notice: fn(n: postgres.Notice) {
+            notices.append(n)
+        }
+    }) ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.query("SHOW application_name") ! { assert(false) return }
+    let r = con.fetch_one() ! { assert(false) return }
+    assert(isset(r))
+    if isset(r) : assert((r["application_name"] ?? "").to_string() == "valk-pg-test-suite")
+
+    con.query("SHOW statement_timeout") ! { assert(false) return }
+    let r2 = con.fetch_one() ! { assert(false) return }
+    assert(isset(r2))
+    if isset(r2) : assert((r2["statement_timeout"] ?? "").to_string() == "15s")
+
+    // NUL byte in startup parameter is rejected
+    let nul_err = false
+    postgres.connect_options(postgres.ConnectOptions {
+        host: "127.0.0.1"
+        port: 5432
+        user: "test"
+        password: "root"
+        db: "valk_postgres_tests"
+        ssl: postgres.SslOptions { mode: postgres.SslMode.disable }
+        application_name: "bad\0name"
+    }) ! {
+        nul_err = E is .connect
+    }
+    assert(nul_err)
+
+    // Live connect_url against SCRAM server and mTLS server
+    let ucon = postgres.connect_url("postgres://test:root@127.0.0.1:5432/valk_postgres_tests?sslmode=disable&application_name=url_client") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer ucon.close()
+    ucon.ping() ! { assert(false) }
+
+    let mcon = postgres.connect_url(
+        "postgres://test:root@127.0.0.1:5435/valk_postgres_tests?sslmode=verify-ca&sslrootcert=" + test_cert("ca.crt")
+            + "&sslcert=" + test_cert("client.crt")
+            + "&sslkey=" + test_cert("client-encrypted.key")
+            + "&sslpassword=secret"
+    ) ! {
+        println("connect_url mTLS failed: " + E.message)
+        assert(false)
+        return
+    }
+    defer mcon.close()
+    assert(mcon.ssl_enabled())
+    mcon.ping() ! { assert(false) }
+}
+
+test "Notice callback captures multiple server notices" {
+    let notices = Array[postgres.Notice]{}
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+    con.on_notice = fn(n: postgres.Notice) {
+        notices.append(n)
+    }
+
+    con.query("DO $$ BEGIN RAISE NOTICE 'first notice' USING DETAIL = 'd1', HINT = 'h1'; RAISE WARNING 'second warning'; END $$") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(notices.length == 2)
+    assert(notices[0].severity == "NOTICE")
+    assert(notices[0].message == "first notice")
+    assert(notices[0].detail == "d1")
+    assert(notices[0].hint == "h1")
+    assert(notices[1].severity == "WARNING")
+    assert(notices[1].message == "second warning")
+    assert(con.last_notice == "second warning")
+}
+
+test "Safety limits: max_message_size and server-side disconnect EOF" {
+    // 1. max_message_size rejects oversized server frames and marks connection closed
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+    con.max_message_size = 512
+    let proto_err = false
+    con.query("SELECT repeat('A', 4096) AS big") ! {
+        proto_err = E is .protocol
+    }
+    if !proto_err {
+        con.fetch_all() ! {
+            proto_err = E is .protocol
+        }
+    }
+    assert(proto_err)
+    assert(con.closed)
+
+    // Subsequent calls throw .closed cleanly
+    let closed_err = false
+    con.ping() ! { closed_err = E is .closed }
+    assert(closed_err)
+
+    // 2. Server-side pg_terminate_backend causes clean disconnect (no infinite spin)
+    let victim = connect() ! { println(E.message) assert(false) return }
+    defer victim.close()
+    let admin = connect() ! { println(E.message) assert(false) return }
+    defer admin.close()
+
+    admin.exec("SELECT pg_terminate_backend(:pid::int)", .{ "pid" => victim.process_id.to(int) }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    time.sleep_ms(50)
+    let eof_err = false
+    victim.query("SELECT 1") ! {
+        eof_err = (E is .closed) || (E is .error)
+    }
+    if !eof_err {
+        victim.fetch_all() ! {
+            eof_err = (E is .closed) || (E is .error)
+        }
+    }
+    assert(eof_err)
+    // A second query after FATAL/EOF must see closed
+    let after_err = false
+    victim.ping() ! { after_err = E is .closed }
+    assert(after_err)
+    assert(victim.closed)
+}
+
+test "Statement cache size 0 (PgBouncer mode) and clear_statement_cache" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    // With statement_cache_size == 0, unnamed statements are used and pg_prepared_statements stays empty
+    con.statement_cache_size = 0
+    each 0 .. 5 as i {
+        con.query("SELECT :x::int + 1 AS v", .{ "x" => i.to(int) }) ! { println(E.message) assert(false) return }
+        let row = con.fetch_one() ! { assert(false) return }
+        assert(isset(row))
+        if isset(row) : assert((row["v"] ?? 0).to_int() == i.to(int) + 1)
+    }
+    con.query("SELECT count(*) AS n FROM pg_prepared_statements") ! { assert(false) return }
+    let cnt0 = con.fetch_one() ! { assert(false) return }
+    assert(isset(cnt0))
+    if isset(cnt0) : assert((cnt0["n"] ?? -1).to_int() == 0)
+
+    // Re-enable caching, cache 3 queries, then clear_statement_cache()
+    con.statement_cache_size = 8
+    con.query("SELECT 1 + :a::int", .{ "a" => 1 }) ! { assert(false) return }
+    con.fetch_all() ! { assert(false) return }
+    con.query("SELECT 2 + :a::int", .{ "a" => 2 }) ! { assert(false) return }
+    con.fetch_all() ! { assert(false) return }
+    con.query("SELECT 3 + :a::int", .{ "a" => 3 }) ! { assert(false) return }
+    con.fetch_all() ! { assert(false) return }
+
+    con.query("SELECT count(*) AS n FROM pg_prepared_statements") ! { assert(false) return }
+    let cnt_cached = con.fetch_one() ! { assert(false) return }
+    assert(isset(cnt_cached))
+    if isset(cnt_cached) : assert((cnt_cached["n"] ?? 0).to_int() >= 3)
+
+    con.clear_statement_cache() ! { println(E.message) assert(false) return }
+    // Verify via simple/unnamed query that cached statements were closed on the server
+    con.statement_cache_size = 0
+    con.query("SELECT count(*) AS n FROM pg_prepared_statements") ! { assert(false) return }
+    let cnt_after = con.fetch_one() ! { assert(false) return }
+    assert(isset(cnt_after))
+    if isset(cnt_after) : assert((cnt_after["n"] ?? -1).to_int() == 0)
+}
+
+test "col_bool consistency and SQL lexer edge cases" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    // col_bool & Value.to_bool must NOT treat "table", "of", "ok", "yellow" as true,
+    // and MUST agree on "t", "T", "true", "yes", "on", "1", "-1", "0.5"
+    con.query("SELECT 'table'::text, 'of'::text, 'ok'::text, 'yellow'::text, 'false'::text, '0'::text, '0.0'::text, ''::text, 't'::text, 'T'::text, 'TRUE'::text, 'yes'::text, 'ON'::text, '1'::text, '-1'::text, '0.5'::text") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(con.next_row() ! { assert(false) return })
+    assert(!con.col_bool(0))
+    assert(!con.col_bool(1))
+    assert(!con.col_bool(2))
+    assert(!con.col_bool(3))
+    assert(!con.col_bool(4))
+    assert(!con.col_bool(5))
+    assert(!con.col_bool(6))
+    assert(!con.col_bool(7))
+    assert(con.col_bool(8))
+    assert(con.col_bool(9))
+    assert(con.col_bool(10))
+    assert(con.col_bool(11))
+    assert(con.col_bool(12))
+    assert(con.col_bool(13))
+    assert(con.col_bool(14))
+    assert(con.col_bool(15))
+    // Value.to_bool agrees on every column
+    let fi: uint = 0
+    while fi < 8 {
+        assert(!con.col_value(fi).to_bool())
+        fi++
+    }
+    let ti: uint = 8
+    while ti < 16 {
+        assert(con.col_value(ti).to_bool())
+        ti++
+    }
+
+    // E'...' escape strings with \' and :fake / ? / ; inside
+    con.query("SELECT E'it\\'s :not_a_param ; ?' AS s, :real::int AS n", .{ "real" => 77 }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let erow = con.fetch_one() ! { assert(false) return }
+    assert(isset(erow))
+    if isset(erow) {
+        assert((erow["s"] ?? "").to_string() == "it's :not_a_param ; ?")
+        assert((erow["n"] ?? 0).to_int() == 77)
+    }
+
+    // Nested block comments /* outer /* inner :fake ; */ still :fake2 */
+    con.query("/* outer /* inner :fake ; */ still :fake2 */ SELECT :v::int AS v; -- trailing comment", .{ "v" => 88 }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let nrow = con.fetch_one() ! { assert(false) return }
+    assert(isset(nrow))
+    if isset(nrow) : assert((nrow["v"] ?? 0).to_int() == 88)
+
+    // Prepared statement with E'...' and nested block comments
+    let pstmt = con.prepare("/* a /* :x */ :y */ SELECT E'\\':z' AS s, :k::int AS k") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer pstmt.close()
+    pstmt.query(.{ "k" => 5 }) ! { println(E.message) assert(false) return }
+    let prow = con.fetch_one() ! { assert(false) return }
+    assert(isset(prow))
+    if isset(prow) {
+        assert((prow["s"] ?? "").to_string() == "':z")
+        assert((prow["k"] ?? 0).to_int() == 5)
+    }
+
+    // Empty array IN (:ids) produces valid IN (NULL) -> 0 rows, no syntax error
+    let empty_ids = Array[int]{}
+    con.query("SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x IN (:ids)", .{ "ids" => empty_ids }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let empty_rows = con.fetch_all() ! { assert(false) return }
+    assert(empty_rows.length == 0)
+
+    // Empty Value with explicit empty array_items also produces valid IN (NULL)
+    let empty_val = postgres.Value { type: postgres.TYPE.array, array_items: Array[postgres.Value]{} }
+    con.query("SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x IN (:ids)", .{ "ids" => empty_val }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert((con.fetch_all() ! { assert(false) return }).length == 0)
+}
+
+test "ping, exec, transaction, begin_with, savepoints, and CancelToken" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.ping() ! { println(E.message) assert(false) }
+
+    con.exec("DROP TABLE IF EXISTS tx_up_t; CREATE TABLE tx_up_t (id int PRIMARY KEY, label text)") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    // exec() returns affected_rows and discards any returned rows
+    let ins = con.exec("INSERT INTO tx_up_t (id, label) VALUES (:id, :label) RETURNING id", .{ "id" => 1, "label" => "a" }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(ins == 1)
+
+    // transaction() commits on success
+    con.transaction(fn(c: postgres.Connection) !postgres.Error {
+        c.ping() !>
+        assert(c.in_transaction())
+        c.exec("INSERT INTO tx_up_t (id, label) VALUES (:id, :label)", .{ "id" => 2, "label" => "b" }) !>
+    }) ! { println(E.message) assert(false) return }
+    assert(!con.in_transaction())
+
+    // transaction() rolls back on error and rethrows
+    let rolled_back = false
+    con.transaction(fn(c: postgres.Connection) !postgres.Error {
+        c.exec("INSERT INTO tx_up_t (id, label) VALUES (:id, :label)", .{ "id" => 3, "label" => "c" }) !>
+        c.exec("INSERT INTO tx_up_t (id, label) VALUES (:id, :label)", .{ "id" => 1, "label" => "dup" }) !>
+    }) ! {
+        rolled_back = E.sqlstate == "23505"
+    }
+    assert(rolled_back)
+    assert(!con.in_transaction())
+
+    // Savepoints: savepoint, rollback_to, release_savepoint
+    con.begin() ! { assert(false) return }
+    con.exec("INSERT INTO tx_up_t (id, label) VALUES (4, 'keep')") ! { assert(false) return }
+    con.savepoint("sp_one") ! { assert(false) return }
+    con.exec("INSERT INTO tx_up_t (id, label) VALUES (5, 'discard')") ! { assert(false) return }
+    con.rollback_to("sp_one") ! { assert(false) return }
+    con.release_savepoint("sp_one") ! { assert(false) return }
+    con.commit() ! { assert(false) return }
+
+    con.query("SELECT id FROM tx_up_t ORDER BY id") ! { assert(false) return }
+    let ids = con.fetch_all() ! { assert(false) return }
+    assert(ids.length == 3) // 1, 2, 4
+
+    // begin_with isolation / read_only / deferrable
+    con.begin_with(postgres.IsolationLevel.serializable, true, true) ! { println(E.message) assert(false) return }
+    con.query("SHOW transaction_isolation") ! { assert(false) return }
+    let iso = con.fetch_one() ! { assert(false) return }
+    assert(isset(iso) && (iso["transaction_isolation"] ?? "").to_string() == "serializable")
+    con.query("SHOW transaction_read_only") ! { assert(false) return }
+    let ro = con.fetch_one() ! { assert(false) return }
+    assert(isset(ro) && (ro["transaction_read_only"] ?? "").to_string() == "on")
+    con.query("SHOW transaction_deferrable") ! { assert(false) return }
+    let def = con.fetch_one() ! { assert(false) return }
+    assert(isset(def) && (def["transaction_deferrable"] ?? "").to_string() == "on")
+    con.commit() ! { assert(false) return }
+
+    // CancelToken cancels an in-progress pg_sleep query with SQLSTATE 57014
+    let token = con.cancel_token() ! { println(E.message) assert(false) return }
+    assert(token.process_id == con.process_id)
+    let cancel_sent = Array[bool]{ false }
+    co fn(tok: postgres.CancelToken, sent: Array[bool]) {
+        time.sleep_ms(120)
+        tok.cancel() ! return
+        sent[0] = true
+    }(token, cancel_sent)
+
+    let canceled = false
+    con.query("SELECT pg_sleep(5)") ! {
+        canceled = E.sqlstate == "57014"
+    }
+    if !canceled {
+        con.fetch_all() ! {
+            canceled = E.sqlstate == "57014"
+        }
+    }
+    assert(canceled)
+    assert(cancel_sent[0])
+    // Connection remains usable after cancellation
+    con.ping() ! { println(E.message) assert(false) }
+
+    con.exec("DROP TABLE tx_up_t") ! { assert(false) return }
+}
+
+test "Statement.start() zero-map API, bytea binary, UUID binary, and float edge cases" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS bin_up_t; CREATE TABLE bin_up_t (id int PRIMARY KEY, data bytea, u uuid, f float8)") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    let raw_bin = "\0\x01\x02hello\xfe\xff"
+    let uuid_str = "550e8400-e29b-41d4-a716-446655440000"
+
+    let ins = con.prepare("INSERT INTO bin_up_t (id, data, u, f) VALUES (:id, :data, :u::uuid, :f)") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer ins.close()
+
+    let zero = 0.0
+    let nan_v = zero / zero
+    let pos_inf = 1.0 / zero
+    let neg_inf = -1.0 / zero
+
+    // Positional zero-map Statement.start().arg().arg_bytes().run()
+    let c1 = ins.start().arg(1).arg_bytes(raw_bin).arg(uuid_str).arg(nan_v).run() ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(c1 == 1)
+
+    // Empty bytea and +Infinity / -Infinity via Value.bytes()
+    let c2 = ins.start().arg(2).arg(postgres.Value.bytes("")).arg(uuid_str).arg(pos_inf).run() ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(c2 == 1)
+
+    let c3 = ins.start().arg(3).arg(null[?String]).arg(null[?String]).arg(neg_inf).run() ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(c3 == 1)
+
+    // Wrong arg count throws error cleanly and keeps statement usable
+    let bad_args = false
+    ins.start().arg(99).run() ! { bad_args = E is .error }
+    assert(bad_args)
+
+    // Read via prepared statement (binary format!)
+    let sel = con.prepare("SELECT id, data, u, f FROM bin_up_t ORDER BY id") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer sel.close()
+
+    sel.start().query() ! { println(E.message) assert(false) return }
+    assert(con.col_binary(1)) // bytea binary!
+    assert(con.col_binary(2)) // uuid binary!
+    assert(con.col_binary(3)) // float8 binary!
+
+    // Row 1: arbitrary binary bytes + UUID + NaN
+    assert(con.next_row() ! { assert(false) return })
+    assert(con.col_int(0) == 1)
+    assert(con.col_bytes(1) == raw_bin)
+    let bb = ByteBuffer.new()
+    assert(con.col_bytes_into(1, bb) == raw_bin.bytes)
+    assert(bb.to_string() == raw_bin)
+    assert(con.col_string(1) == "\\x00010268656c6c6ffeff")
+    let cw = CountingWriter {}
+    let wn = con.col_write_into(1, cw) ! { assert(false) return }
+    assert(wn == 22 && cw.buf.to_string() == "\\x00010268656c6c6ffeff" && cw.writes > 0)
+    assert(con.col_string(2) == uuid_str)
+    let ubuf = ByteBuffer.new()
+    assert(con.col_write(2, ubuf) == 36 && ubuf.to_string() == uuid_str)
+    assert(con.col_float(3).is_nan())
+    assert(con.col_string(3) == "NaN")
+    let fbuf = ByteBuffer.new()
+    assert(con.col_write(3, fbuf) == 3 && fbuf.to_string() == "NaN")
+
+    // Row 2: empty bytea (0 bytes binary -> "\x" text!) + Infinity
+    assert(con.next_row() ! { assert(false) return })
+    assert(con.col_int(0) == 2)
+    assert(!con.col_is_null(1))
+    assert(con.col_bytes(1) == "")
+    assert(con.col_string(1) == "\\x")
+    let ebuf = ByteBuffer.new()
+    assert(con.col_write(1, ebuf) == 2 && ebuf.to_string() == "\\x")
+    let ecw = CountingWriter {}
+    assert((con.col_write_into(1, ecw) ! { assert(false) return }) == 2 && ecw.buf.to_string() == "\\x")
+    assert(con.col_float(3).is_infinite() && con.col_float(3) > 0)
+    assert(con.col_string(3) == "Infinity")
+
+    // Row 3: NULL bytea + -Infinity
+    assert(con.next_row() ! { assert(false) return })
+    assert(con.col_is_null(1))
+    assert(con.col_bytes(1) == "")
+    assert(con.col_float(3).is_infinite() && con.col_float(3) < 0)
+    assert(con.col_string(3) == "-Infinity")
+    assert(!(con.next_row() ! { assert(false) return }))
+
+    // Also verify fetch_all() Value.is_bytes() / to_bytes() / to_string() in BOTH text and binary modes
+    con.statement_cache_size = 0
+    con.query("SELECT id, data, u, f FROM bin_up_t ORDER BY id") ! { assert(false) return }
+    let text_rows = con.fetch_all() ! { assert(false) return }
+    sel.query() ! { assert(false) return }
+    let bin_rows = con.fetch_all() ! { assert(false) return }
+    assert(text_rows.length == 3 && bin_rows.length == 3)
+    let td0 = text_rows[0]["data"] ?? postgres.Value.null()
+    let bd0 = bin_rows[0]["data"] ?? postgres.Value.null()
+    assert(td0.is_bytes() && bd0.is_bytes())
+    assert(td0.to_bytes() == raw_bin && bd0.to_bytes() == raw_bin)
+    assert(td0.to_string() == bd0.to_string())
+    assert((text_rows[0]["f"] ?? "").to_string() == "NaN" && (bin_rows[0]["f"] ?? "").to_string() == "NaN")
+    assert((text_rows[1]["f"] ?? "").to_string() == "Infinity" && (bin_rows[1]["f"] ?? "").to_string() == "Infinity")
+    assert((text_rows[2]["f"] ?? "").to_string() == "-Infinity" && (bin_rows[2]["f"] ?? "").to_string() == "-Infinity")
+
+    // Verify valk-sql bytea <-> sql.TYPE.blob round-trip (text + cached binary!)
+    let db = postgres.database(con)
+    con.statement_cache_size = 16
+    db.exec("INSERT INTO bin_up_t (id, data) VALUES (:id, :data)", .{
+        "id" => 4
+        "data" => sql.Value.of_blob(raw_bin)
+    }) ! { println(E.message) assert(false) return }
+
+    each 0 .. 2 {
+        let srow = db.one("SELECT data FROM bin_up_t WHERE id = :id", .{ "id" => 4 }) ! {
+            println(E.message)
+            assert(false)
+            return
+        }
+        assert(isset(srow))
+        if isset(srow) {
+            let bv = srow.get("data") !? sql.Value.null()
+            assert(bv.type == sql.TYPE.blob)
+            assert(bv.text == raw_bin)
+        }
+    }
+
+    con.exec("DROP TABLE bin_up_t") ! { assert(false) return }
+}
+
+test "PostgreSQL array literal parsing (parse_pg_array and Value.to_array)" {
+    let empty = postgres.parse_pg_array("{}") ! { assert(false) return }
+    assert(empty.length == 0)
+
+    let ints = postgres.parse_pg_array("{1,2,3}") ! { assert(false) return }
+    assert(ints.length == 3 && ints[0].to_int() == 1 && ints[2].to_int() == 3)
+
+    let mixed = postgres.parse_pg_array("{\"a,b\",\"c\\\"d\",\"e\\\\f\",\"\",NULL,null,\"NULL\"}") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(mixed.length == 7)
+    assert(mixed[0].to_string() == "a,b")
+    assert(mixed[1].to_string() == "c\"d")
+    assert(mixed[2].to_string() == "e\\f")
+    assert(mixed[3].to_string() == "")
+    assert(mixed[4].is_null())
+    assert(mixed[5].is_null())
+    assert(!mixed[6].is_null() && mixed[6].to_string() == "NULL")
+
+    // Nested 2D array with dimension prefix
+    let nested = postgres.parse_pg_array("[1:2][1:2]={{10,20},{30,40}}") ! { println(E.message) assert(false) return }
+    assert(nested.length == 2)
+    let r0 = nested[0].to_array() ! { assert(false) return }
+    let r1 = nested[1].to_array() ! { assert(false) return }
+    assert(r0[0].to_int() == 10 && r0[1].to_int() == 20)
+    assert(r1[0].to_int() == 30 && r1[1].to_int() == 40)
+
+    // max_depth DoS limit
+    let depth_err = false
+    postgres.parse_pg_array("{{{{1}}}}", 3) ! { depth_err = E is .error }
+    assert(depth_err)
+
+    // Malformed arrays rejected
+    let bad1 = false
+    postgres.parse_pg_array("{1,,2}") ! { bad1 = E is .error }
+    assert(bad1)
+    let bad2 = false
+    postgres.parse_pg_array("{1,2") ! { bad2 = E is .error }
+    assert(bad2)
+    let bad3 = false
+    postgres.parse_pg_array("{1} extra") ! { bad3 = E is .error }
+    assert(bad3)
+
+    // Live PostgreSQL array round-trip
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+    con.query("SELECT ARRAY['hello, world', 'quote\"here', NULL, 'NULL']::text[] AS arr") ! { assert(false) return }
+    let row = con.fetch_one() ! { assert(false) return }
+    assert(isset(row))
+    if isset(row) {
+        let arr = (row["arr"] ?? postgres.Value.null()).to_array() ! { println(E.message) assert(false) return }
+        assert(arr.length == 4)
+        assert(arr[0].to_string() == "hello, world")
+        assert(arr[1].to_string() == "quote\"here")
+        assert(arr[2].is_null())
+        assert(!arr[3].is_null() && arr[3].to_string() == "NULL")
+    }
+}
+
+test "Streaming CopyWriter and copy_in_bytes" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS copy_up_t; CREATE TABLE copy_up_t (id int, name text, raw bytea)") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    // Cell-by-cell streaming CopyWriter spanning > COPY_CHUNK (64 KiB)
+    let cw = con.begin_copy_rows("copy_up_t", .{ "id", "name", "raw" }) ! { println(E.message) assert(false) return }
+    let sample_bytes = "\0\xab\xcd\xff"
+    each 0 .. 1200 as i {
+        cw.write_value(i.to(int)) ! { assert(false) return }
+        if i == 0 {
+            cw.write_null() ! { assert(false) return }
+        } else {
+            cw.write_value("row\t" + i + "\n\\end") ! { assert(false) return }
+        }
+        cw.write_bytes(sample_bytes) ! { assert(false) return }
+        cw.end_row() ! { assert(false) return }
+    }
+    // Also test write_row() on the same writer
+    cw.write_row(.{ 9999, "direct", postgres.Value.bytes(sample_bytes) }) ! { println(E.message) assert(false) return }
+    let copied = cw.finish() ! { println(E.message) assert(false) return }
+    assert(copied == 1201)
+    assert(cw.finished)
+
+    // Calling write_value after finish throws closed
+    let fin_err = false
+    cw.write_value(1) ! { fin_err = E is .closed }
+    assert(fin_err)
+
+    // Verify first and last rows
+    con.query("SELECT id, name, raw FROM copy_up_t WHERE id IN (0, 1, 9999) ORDER BY id") ! { assert(false) return }
+    let rows = con.fetch_all() ! { assert(false) return }
+    assert(rows.length == 3)
+    assert((rows[0]["name"] ?? "").is_null())
+    assert((rows[0]["raw"] ?? postgres.Value.null()).to_bytes() == sample_bytes)
+    assert((rows[1]["name"] ?? "").to_string() == "row\t1\n\\end")
+    assert((rows[2]["name"] ?? "").to_string() == "direct")
+
+    // abort() discards everything and keeps connection usable
+    let cw2 = con.begin_copy_rows("copy_up_t", .{ "id", "name", "raw" }) ! { assert(false) return }
+    cw2.write_row(.{ 50000, "should_not_exist", null }) ! { assert(false) return }
+    cw2.abort("testing abort") ! { println(E.message) assert(false) return }
+    assert(cw2.finished)
+
+    con.query("SELECT count(*) AS n FROM copy_up_t WHERE id = 50000") ! { assert(false) return }
+    let ab = con.fetch_one() ! { assert(false) return }
+    assert(isset(ab) && (ab["n"] ?? -1).to_int() == 0)
+
+    // copy_in_bytes
+    let csv_data = "id,name\n70001,alpha\n70002,beta\n"
+    let csv_count = con.copy_in_bytes("COPY copy_up_t (id, name) FROM STDIN (FORMAT csv, HEADER)", csv_data) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(csv_count == 2)
+
+    con.exec("DROP TABLE copy_up_t") ! { assert(false) return }
+}
+
+test "Pipeline: accessors, batch atomicity, cross-connection check, TimeZone invalidation, and COPY safety" {
+    let con1 = connect() ! { println(E.message) assert(false) return }
+    let con2 = connect() ! { println(E.message) assert(false) return }
+    defer con2.close()
+
+    con1.exec("DROP TABLE IF EXISTS pipe_up_t; CREATE TABLE pipe_up_t (id int PRIMARY KEY, label text, payload bytea)") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    let other_stmt = con2.prepare("SELECT 1") ! { assert(false) return }
+    defer other_stmt.close()
+
+    let pipe = postgres.Pipeline.new(con1) ! { println(E.message) assert(false) return }
+    defer pipe.close()
+    pipe.max_idle_results = 4
+    pipe.max_retained_row_bytes = 4096
+
+    // Cross-connection statement rejected by both query() and start()
+    let cross_q = false
+    pipe.query(other_stmt) ! { cross_q = E is .error }
+    assert(cross_q)
+    let cross_s = false
+    pipe.start(other_stmt).run() ! { cross_s = E is .error }
+    assert(cross_s)
+
+    // Pipeline.prepare() on an already-active pipeline
+    let ins = pipe.prepare("INSERT INTO pipe_up_t (id, label, payload) VALUES (:id, :label, :payload)") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let sel = pipe.prepare("SELECT id, label, payload FROM pipe_up_t ORDER BY id") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+
+    // Atomic Pipeline.batch() — success path with both add() and start().arg().done()
+    let raw = "\0\x05\xfe"
+    let bres = pipe.batch()
+        .add(ins, .{ "id" => 1, "label" => "one", "payload" => postgres.Value.bytes(raw) }) ! { assert(false) return }
+        .start(ins).arg(2).arg("two").arg_bytes("").done() ! { assert(false) return }
+        .add(sel) ! { assert(false) return }
+        .run() ! { println(E.message) assert(false) return }
+    assert(bres.length == 3)
+    assert(bres[0].affected_rows == 1)
+    assert(bres[1].affected_rows == 1)
+
+    // PipelineResult full accessor parity (col_name, col_index, col_value, col_bytes, col_bytes_into, col_write, col_write_into)
+    let r = bres[2]
+    assert(r.col_count() == 3)
+    assert(r.col_name(0) == "id" && r.col_name(1) == "label" && r.col_name(2) == "payload")
+    assert((r.col_index("payload") !? 99) == 2)
+    assert(r.next_row())
+    assert(r.col_int(0) == 1)
+    assert(r.col_string(1) == "one")
+    assert(r.col_bytes(2) == raw)
+    let pbb = ByteBuffer.new()
+    assert(r.col_bytes_into(2, pbb) == raw.bytes && pbb.to_string() == raw)
+    assert(r.col_value(2).is_bytes() && r.col_value(2).to_bytes() == raw)
+    let pcw = CountingWriter {}
+    assert((r.col_write_into(2, pcw) ! { assert(false) return }) == 8 && pcw.buf.to_string() == "\\x0005fe")
+
+    // Row 2: empty binary bytea in PipelineResult
+    assert(r.next_row())
+    assert(r.col_int(0) == 2)
+    assert(r.col_bytes(2) == "")
+    assert(r.col_string(2) == "\\x")
+    let peb = ByteBuffer.new()
+    assert(r.col_write(2, peb) == 2 && peb.to_string() == "\\x")
+    each bres as item : item.release()
+
+    // fetch_all() / fetch_one() on PipelineResult
+    let all_res = pipe.query(sel) ! { assert(false) return }
+    let all_rows = all_res.fetch_all()
+    assert(all_rows.length == 2)
+    assert((all_rows[0]["payload"] ?? postgres.Value.null()).to_bytes() == raw)
+    all_res.release()
+
+    // Atomic Pipeline.batch() — failure in statement 2 rolls back statement 1!
+    let batch_failed = false
+    pipe.batch()
+        .start(ins).arg(3).arg("three").arg(null[?String]).done() ! { assert(false) return }
+        .start(ins).arg(1).arg("duplicate_pk").arg(null[?String]).done() ! { assert(false) return }
+        .start(ins).arg(4).arg("never_runs").arg(null[?String]).done() ! { assert(false) return }
+        .run() ! {
+            batch_failed = E.sqlstate == "23505"
+        }
+    assert(batch_failed)
+
+    // Row 3 MUST have been rolled back!
+    let check_res = pipe.query(sel) ! { println(E.message) assert(false) return }
+    assert(check_res.fetch_all().length == 2)
+    check_res.release()
+
+    // TimeZone change invalidates cached binary result format for timestamptz
+    let set_utc = pipe.prepare("SET TimeZone = 'UTC'") ! { assert(false) return }
+    let set_ny = pipe.prepare("SET TimeZone = 'America/New_York'") ! { assert(false) return }
+    let get_tz = pipe.prepare("SELECT '2024-06-15 12:00:00+00'::timestamptz AS ts") ! { assert(false) return }
+
+    (pipe.query(set_utc) ! { assert(false) return }).release()
+    let tz_utc = pipe.query(get_tz) ! { assert(false) return }
+    assert(tz_utc.col_binary(0))
+    assert(tz_utc.next_row() && tz_utc.col_string(0) == "2024-06-15 12:00:00+00")
+    tz_utc.release()
+
+    (pipe.query(set_ny) ! { assert(false) return }).release()
+    let tz_ny = pipe.query(get_tz) ! { assert(false) return }
+    assert(!tz_ny.col_binary(0)) // invalidated because TimeZone is no longer UTC!
+    assert(tz_ny.next_row() && tz_ny.col_string(0) == "2024-06-15 08:00:00-04")
+    tz_ny.release()
+
+    // Oversized result buffer is not retained in idle_results above max_retained_row_bytes
+    let big_stmt = pipe.prepare("SELECT repeat('Z', 16000) AS big") ! { assert(false) return }
+    let big_res = pipe.query(big_stmt) ! { assert(false) return }
+    assert(big_res.next_row() && big_res.col_string(0).length == 16000)
+    big_res.release()
+
+    // Cleanup table before testing COPY failure (which closes pipeline)
+    let drop_stmt = pipe.prepare("DROP TABLE pipe_up_t") ! { assert(false) return }
+    (pipe.query(drop_stmt) ! { assert(false) return }).release()
+
+    // COPY inside a pipeline fails cleanly with .closed instead of hanging
+    let copy_stmt = pipe.prepare("COPY (SELECT 1) TO STDOUT") ! { assert(false) return }
+    let copy_failed = false
+    pipe.query(copy_stmt) ! { copy_failed = E is .closed }
+    assert(copy_failed)
+    assert(pipe.closed)
+}

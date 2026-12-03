@@ -1,5 +1,9 @@
 use valk.sync
 use valk.mem
+use valk.io
+
+value MAX_IDLE_PIPELINE_QUERIES (64)
+value MAX_RETAINED_QUERY_BYTES (65536)
 
 /// Runs prepared statements for many coroutines of one thread over one connection, without
 /// waiting for each result before sending the next query.
@@ -7,7 +11,8 @@ use valk.mem
 /// Queries that coroutines start while the previous batch is on its way go out together in
 /// one write, and the results come back in one stream, so a busy server makes far fewer
 /// round trips and system calls than with a connection per query. Each query is its own
-/// implicit transaction: an error fails that query only.
+/// implicit transaction: an error fails that query only. Use `batch()` to send several
+/// statements sharing a single `Sync` as one atomic transaction.
 ///
 /// A pipeline belongs to the thread that made it; its connection must not be used directly
 /// any more.
@@ -30,6 +35,10 @@ use valk.mem
     // Results given back with `release`, and queries built with `start`, reused
     idle_results: Array[PipelineResult] (.{})
     idle_queries: Array[PipelineQuery] (.{})
+    /// Maximum number of released `PipelineResult` objects kept in the pool (default 64).
+    + max_idle_results: uint (64)
+    /// Maximum `rows` buffer capacity retained when a `PipelineResult` is released (default 256 KiB).
+    + max_retained_row_bytes: uint (256 * 1024)
     /// Why the connection stopped working; every query after that throws `closed`.
     ~ failure: String ("")
     /// Whether the pipeline stopped working, after `close` or a connection failure.
@@ -54,6 +63,117 @@ use valk.mem
         return this.pending.length
     }
 
+    /// Prepares a new statement on this pipeline's connection without interrupting in-flight
+    /// pipelined queries.
+    + fn prepare(sql: String) Statement !Error {
+        if this.closed : throw .closed("The pipeline is closed" + (this.failure.length > 0 ? ": " + this.failure : ""))
+        let names = Array[String]{}
+        let text = number_names(sql, names)
+        if names.length > MAX_WIRE_PARAMS {
+            throw .error("Too many statement parameters (%{names.length}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        }
+        let con = this.con
+        con.prepared_counter++
+        let name = "p" + con.prepared_counter
+
+        let s = con.sender
+        let pb = con.packetbuf
+        s.clear()
+        pb.clear()
+        s.write(name)
+        s.write_byte(0)
+        s.write(text)
+        s.write_byte(0)
+        s.write_u16_be(0)
+        con.write_message('P') ! {
+            s.clear()
+            pb.clear()
+            throw E
+        }
+        s.write_byte('S')
+        s.write(name)
+        s.write_byte(0)
+        con.write_message('D') ! {
+            s.clear()
+            pb.clear()
+            throw E
+        }
+        con.write_message('S') ! {
+            s.clear()
+            pb.clear()
+            throw E
+        }
+        this.out.write(pb)
+        pb.clear()
+
+        let dummy_stmt = Statement {
+            sql: sql
+            con: con
+            name: name
+            names: names
+            column_names: Array[String]{}
+            column_types: Array[uint]{}
+        }
+        let waker = sync.Waker.new() ! throw .error("Failed to create a waker", "", "", "", "")
+        let res = PipelineResult {
+            pipeline: this
+            statement: dummy_stmt
+            formats: Array[u8]{}
+            waker: waker
+            is_prepare: true
+        }
+        this.pending.push_back(res)
+        this.write_waker.wake()
+        if this.pending.length == 1 : this.read_waker.wake()
+        while !res.done : res.waker.wait()
+        if res.failed {
+            if res.sqlstate.length == 0 : throw .closed(res.message)
+            throw .error(res.message, res.sqlstate, res.severity, res.detail, res.hint)
+        }
+        if res.prep_param_count != names.length {
+            // Close the unwanted server statement cleanly through the pipeline
+            this.close_statement_async(name)
+            throw .error("A prepared statement takes its values by name: use :name instead of $1 or ?", "", "", "", "")
+        }
+        return dummy_stmt
+    }
+
+    fn close_statement_async(name: String) {
+        if this.closed : return
+        let con = this.con
+        let s = con.sender
+        let pb = con.packetbuf
+        s.clear()
+        pb.clear()
+        s.write_byte('S')
+        s.write(name)
+        s.write_byte(0)
+        con.write_message('C') ! { s.clear() pb.clear() return }
+        con.write_message('S') ! { s.clear() pb.clear() return }
+        this.out.write(pb)
+        pb.clear()
+        let dummy = Statement {
+            sql: ""
+            con: con
+            name: name
+            names: Array[String]{}
+            column_names: Array[String]{}
+            column_types: Array[uint]{}
+        }
+        let waker = sync.Waker.new() ! return
+        let res = PipelineResult {
+            pipeline: this
+            statement: dummy
+            formats: Array[u8]{}
+            waker: waker
+            is_prepare: true
+        }
+        this.pending.push_back(res)
+        this.write_waker.wake()
+        if this.pending.length == 1 : this.read_waker.wake()
+        while !res.done : res.waker.wait()
+    }
+
     /// Runs `statement` with `values` bound to its `:name` placeholders and returns its rows
     /// once they arrived. The calling coroutine waits; other coroutines keep running and may
     /// add their queries meanwhile.
@@ -63,8 +183,9 @@ use valk.mem
     + fn query(statement: Statement, values: ?Map[?Value] (null)) PipelineResult !Error {
         if this.closed : throw .closed("The pipeline is closed" + (this.failure.length > 0 ? ": " + this.failure : ""))
         if statement.closed : throw .closed("The statement is closed")
+        if statement.con != this.con : throw .error("The statement belongs to a different connection", "", "", "", "")
         let formats = this.result_formats(statement)
-        this.encode(statement, values) !>
+        this.encode(statement, values, formats, true) !>
         return this.submit(statement, formats) !>
     }
 
@@ -79,15 +200,18 @@ use valk.mem
         if q.statement != statement : q.statement = statement
         q.count = 0
         q.ran = false
-        let payload = q.payload
-        payload.clear()
-        // Unnamed portal, the statement, all parameters as text
-        payload.write_byte(0)
-        payload.write(statement.name)
-        payload.write_byte(0)
-        payload.write_u16_be(0)
-        payload.write_u16_be(statement.names.length.to(u16))
+        q.has_binary = false
+        q.arg_formats.clear()
+        q.payload.clear()
+        q.error_msg = statement.con != this.con ? "The statement belongs to a different connection" : ""
         return q
+    }
+
+    /// Starts an atomic multi-statement pipelined batch: all added statements share a single
+    /// `Sync`, so PostgreSQL executes them in one implicit transaction (rolling back the whole
+    /// batch if any statement fails) in a single round trip.
+    + fn batch() PipelineBatch {
+        return PipelineBatch { pipeline: this }
     }
 
     // Queues the result of the query whose messages were just added to `out`, and waits for it
@@ -127,50 +251,87 @@ use valk.mem
         this.con.close()
     }
 
-    // Bind, Execute and Sync for the statement, after the messages already queued
-    fn encode(statement: Statement, values: ?Map[?Value]) !Error {
+    // Bind, Execute (and optionally Sync) for the statement, appended to `target`
+    fn encode_into(target: ByteBuffer, statement: Statement, values: ?Map[?Value], formats: Array[u8], with_sync: bool) !Error {
         let con = this.con
+        if statement.names.length > MAX_WIRE_PARAMS {
+            throw .error("Too many query parameters (%{statement.names.length}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        }
+        if formats.length > MAX_WIRE_PARAMS {
+            throw .error("Too many result columns (%{formats.length}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        }
+        let binds = con.final_binds
+        binds.clear()
+        defer { binds.clear() }
+        each statement.names as name {
+            let given = values ?! throw .error("No value for the placeholder ':" + name + "'", "", "", "", "")
+            let value = given.get(name) ! throw .error("No value for the placeholder ':" + name + "'", "", "", "", "")
+            binds.append(value ?? Value.null())
+        }
         let s = con.sender
+        let pb = con.packetbuf
         s.clear()
-        // Unnamed portal, the statement, all parameters as text
+        pb.clear()
+        // Unnamed portal, the statement, parameter formats
         s.write_byte(0)
         s.write(statement.name)
         s.write_byte(0)
-        s.write_u16_be(0)
-        s.write_u16_be(statement.names.length.to(u16))
-        each statement.names as name {
-            let given = values ?! {
-                s.clear()
-                throw .error("No value for the placeholder ':" + name + "'", "", "", "", "")
-            }
-            let value = given.get(name) ! {
-                s.clear()
-                throw .error("No value for the placeholder ':" + name + "'", "", "", "", "")
-            }
-            con.write_param(s, value ?? Value.null())
+        if has_binary_params(binds) {
+            s.write_u16_be(binds.length.to(u16))
+            each binds as bind : s.write_u16_be(bind.type == TYPE.bytes ? FORMAT_BINARY.to(u16) : FORMAT_TEXT.to(u16))
+        } else {
+            s.write_u16_be(0)
         }
-        let formats = statement.result_formats
+        s.write_u16_be(binds.length.to(u16))
+        each binds as bind {
+            con.write_param(s, bind) ! {
+                s.clear()
+                pb.clear()
+                throw E
+            }
+        }
         s.write_u16_be(formats.length.to(u16))
         each formats as format : s.write_u16_be(format.to(u16))
-        let pb = con.packetbuf
-        pb.clear()
-        con.write_message('B')
+        con.write_message('B') ! {
+            s.clear()
+            pb.clear()
+            throw E
+        }
         s.write_byte(0)
         s.write_u32_be(0)
-        con.write_message('E')
-        con.write_message('S')
-        this.out.write(pb)
+        con.write_message('E') ! {
+            s.clear()
+            pb.clear()
+            throw E
+        }
+        if with_sync {
+            con.write_message('S') ! {
+                s.clear()
+                pb.clear()
+                throw E
+            }
+        }
+        target.write(pb)
         pb.clear()
     }
 
-    // Binary where the column type can be decoded, as `query` asks for
+    fn encode(statement: Statement, values: ?Map[?Value], formats: Array[u8], with_sync: bool) !Error {
+        this.encode_into(this.out, statement, values, formats, with_sync) !>
+    }
+
+    // Binary where the column type can be decoded, re-checked when TimeZone or DateStyle changes.
+    // Allocates a fresh array on invalidation so in-flight results keep their original snapshot.
     fn result_formats(statement: Statement) Array[u8] {
-        if statement.result_formats.length == statement.column_types.length : return statement.result_formats
-        let formats = statement.result_formats
-        formats.clear()
+        let gen = this.con.format_generation
+        if statement.result_formats.length == statement.column_types.length && statement.result_formats_gen == gen {
+            return statement.result_formats
+        }
+        let formats = Array[u8].new(statement.column_types.length)
         each statement.column_types as type {
             formats.append(this.con.binary_capable(type) ? FORMAT_BINARY : FORMAT_TEXT)
         }
+        statement.result_formats = formats
+        statement.result_formats_gen = gen
         return formats
     }
 
@@ -186,6 +347,7 @@ use valk.mem
             this.spare = batch
             this.con.con.write(batch) ! {
                 this.fail("Failed to send bytes to the server")
+                this.con.mark_closed()
                 return
             }
             batch.clear()
@@ -200,12 +362,13 @@ use valk.mem
                 this.read_waker.wait()
                 continue
             }
-            if !con.debug {
+            if !con.debug && result.ends_with_sync && !result.is_prepare {
                 // Fast path: drain complete messages already buffered in `con.data_in`
                 // without per-row ByteReader / slice view overhead
                 let buf = con.data_in
                 let buf_len = buf.length
                 let offset = con.read_offset
+                let max_msg = con.max_message_size
                 if offset + 5 <= buf_len {
                     @unsafe
                     let in_data = buf.data
@@ -215,7 +378,7 @@ use valk.mem
                         let mtype = @ptrv(in_data, u8, offset)
                         if mtype == 'D' {
                             let mlen = read_be32_ptr(in_data, offset + 1)
-                            if mlen < 4 || buf_len - offset < mlen + 1 : break
+                            if mlen < 4 || (max_msg > 0 && mlen > max_msg) || buf_len - offset < mlen + 1 : break
                             let payload_len = mlen - 4
                             rows.reserve(4 + payload_len)
                             let dst = rows.data.@offset(rows.length)
@@ -225,11 +388,11 @@ use valk.mem
                             offset += 1 + mlen
                         } else if mtype == '2' {
                             let mlen = read_be32_ptr(in_data, offset + 1)
-                            if mlen < 4 || buf_len - offset < mlen + 1 : break
+                            if mlen < 4 || (max_msg > 0 && mlen > max_msg) || buf_len - offset < mlen + 1 : break
                             offset += 1 + mlen
                         } else if mtype == 'C' {
                             let mlen = read_be32_ptr(in_data, offset + 1)
-                            if mlen < 4 || buf_len - offset < mlen + 1 : break
+                            if mlen < 4 || (max_msg > 0 && mlen > max_msg) || buf_len - offset < mlen + 1 : break
                             let pstart = offset + 5
                             let end = pstart + (mlen - 4)
                             if end > pstart && @ptrv(in_data, u8, end - 1) == 0 : end--
@@ -269,7 +432,8 @@ use valk.mem
                 }
             }
             con.recv() ! {
-                this.fail("Failed to read from the server")
+                this.fail(E.message)
+                con.mark_closed()
                 return
             }
             let type = con.msg_type
@@ -284,9 +448,20 @@ use valk.mem
                 let start = end
                 while start > r.pos && tag[start - 1] != ' ' : start--
                 result.set_affected(tag.view(start, end - start).to_uint() !? 0)
+                if !result.ends_with_sync && !result.failed {
+                    this.pending.pop_front() _
+                    result.done = true
+                    result.waker.wake()
+                }
+            } else if type == 'I' {
+                if !result.ends_with_sync && !result.failed {
+                    this.pending.pop_front() _
+                    result.done = true
+                    result.waker.wake()
+                }
             } else if type == 'E' {
                 result.failed = true
-                while true {
+                while r.remaining().length > 0 {
                     let field = r.read_byte()
                     if field == 0 : break
                     let value = r.read_cstring()
@@ -301,8 +476,68 @@ use valk.mem
                 this.pending.pop_front() _
                 result.done = true
                 result.waker.wake()
+                // If an earlier statement in a batch failed, PostgreSQL skipped the remaining
+                // commands up to Sync: complete all remaining members of this batch with the error.
+                if !result.ends_with_sync {
+                    while true {
+                        let next = this.pending.pop_front() ! break
+                        next.failed = true
+                        next.message = result.message
+                        next.sqlstate = result.sqlstate
+                        next.severity = result.severity
+                        next.detail = result.detail
+                        next.hint = result.hint
+                        next.done = true
+                        next.waker.wake()
+                        if next.ends_with_sync : break
+                    }
+                }
+            } else if result.is_prepare && (type == '1' || type == '3' || type == 't' || type == 'T' || type == 'n') {
+                if type == 't' {
+                    if r.remaining().length < 2 {
+                        this.fail("Truncated ParameterDescription from the server")
+                        con.close()
+                        return
+                    }
+                    result.prep_param_count = r.read_u16_be()
+                } else if type == 'T' {
+                    if r.remaining().length < 2 {
+                        this.fail("Truncated RowDescription from the server")
+                        con.close()
+                        return
+                    }
+                    let count: uint = r.read_u16_be()
+                    let cnames = result.statement.column_names
+                    let ctypes = result.statement.column_types
+                    let i: uint = 0
+                    while i++ < count {
+                        let cname = r.read_cstring()
+                        if r.remaining().length < 18 {
+                            this.fail("Truncated column descriptor in RowDescription")
+                            con.close()
+                            return
+                        }
+                        r.skip(4)
+                        r.skip(2)
+                        let type_oid: uint = r.read_u32_be()
+                        r.skip(2)
+                        r.skip(4)
+                        r.skip(2)
+                        cnames.append(cname)
+                        ctypes.append(type_oid)
+                    }
+                }
+            } else if type == '2' || type == 'n' || type == 's' {
+                // BindComplete, NoData, PortalSuspended need nothing
+            } else if type == 'G' || type == 'H' {
+                this.fail("COPY statements are not supported inside a Pipeline")
+                con.close()
+                return
+            } else {
+                this.fail("Unexpected message from the server in pipeline: '" + type.to_ascii_string() + "'")
+                con.close()
+                return
             }
-            // BindComplete, NoData, EmptyQueryResponse and PortalSuspended need nothing
         }
     }
 
@@ -323,48 +558,340 @@ use valk.mem
     }
 }
 
-/// A query of a prepared statement being built with `Pipeline.start`: add its values with
-/// `arg`, in the order of the placeholders, then send it with `run`.
-+ class PipelineQuery {
+/// An atomic multi-statement pipelined batch started with `Pipeline.batch()`.
+///
+/// Add statements with `add(stmt, values)` or zero-map `start(stmt).arg(...).done()`, then
+/// send them all together sharing one `Sync` with `run()`.
++ class PipelineBatch {
     pipeline: Pipeline
-    statement: Statement
-    // The Bind message so far
-    payload: ByteBuffer (.new(128))
-    count: uint (0)
+    buf: ByteBuffer (.new(256))
+    stmts: Array[Statement] (.{})
+    formats_list: Array[Array[u8]] (.{})
     ran: bool (false)
 
-    /// Adds the value of the next placeholder: an integer, float, bool, `String`, null for a
-    /// nullable type, or anything `postgres.convert` takes. Returns the query, for chaining.
-    + fn arg(value: $T) PipelineQuery {
-        let payload = this.payload
+    /// Appends a prepared statement with named `values` to this batch.
+    + fn add(statement: Statement, values: ?Map[?Value] (null)) PipelineBatch !Error {
+        if this.ran : throw .error("The pipeline batch was already run", "", "", "", "")
+        if this.pipeline.closed : throw .closed("The pipeline is closed" + (this.pipeline.failure.length > 0 ? ": " + this.pipeline.failure : ""))
+        if statement.closed : throw .closed("The statement is closed")
+        if statement.con != this.pipeline.con : throw .error("The statement belongs to a different connection", "", "", "", "")
+        let formats = this.pipeline.result_formats(statement)
+        this.pipeline.encode_into(this.buf, statement, values, formats, false) !>
+        this.stmts.append(statement)
+        this.formats_list.append(formats)
+        return this
+    }
+
+    /// Starts adding a statement with positional `arg()` / `arg_bytes()` values; finish with `.done()`.
+    + fn start(statement: Statement) PipelineBatchQuery {
+        return PipelineBatchQuery {
+            batch: this
+            statement: statement
+            error_msg: statement.con != this.pipeline.con ? "The statement belongs to a different connection" : ""
+        }
+    }
+
+    /// Number of statements queued in this batch.
+    + fn length() uint {
+        return this.stmts.length
+    }
+
+    /// Sends every queued statement followed by a single `Sync` and returns their results in
+    /// order. If any statement fails on the server, PostgreSQL rolls back the entire batch and
+    /// `run()` throws the server error (releasing all batch results).
+    + fn run() Array[PipelineResult] !Error {
+        if this.ran : throw .error("The pipeline batch was already run", "", "", "", "")
+        this.ran = true
+        let pipeline = this.pipeline
+        if pipeline.closed : throw .closed("The pipeline is closed" + (pipeline.failure.length > 0 ? ": " + pipeline.failure : ""))
+        let count = this.stmts.length
+        if count == 0 : return Array[PipelineResult]{}
+
+        let results = Array[PipelineResult].new(count)
+        each 0 .. count as i {
+            let r = pipeline.take_result(this.stmts[i], this.formats_list[i]) ! {
+                each results as prev : prev.release()
+                throw E
+            }
+            r.ends_with_sync = (i + 1 == count)
+            results.append(r)
+        }
+
+        // Append all Bind+Execute frames followed by one Sync
+        let out = pipeline.out
+        out.write(this.buf)
+        out.write_byte('S')
+        out.write_u32_be(4)
+        this.buf.clear()
+
+        let was_empty = pipeline.pending.length == 0
+        each results as r : pipeline.pending.push_back(r)
+        pipeline.write_waker.wake()
+        if was_empty : pipeline.read_waker.wake()
+
+        // Waiting for the last item guarantees every earlier item in the batch is also done
+        let last = results[count - 1]
+        while !last.done : last.waker.wait()
+
+        // Check if any item failed (prefer the first error)
+        each results as r {
+            if r.failed {
+                let message = r.message
+                let sqlstate = r.sqlstate
+                let severity = r.severity
+                let detail = r.detail
+                let hint = r.hint
+                each results as item : item.release()
+                if sqlstate.length == 0 : throw .closed(message)
+                throw .error(message, sqlstate, severity, detail, hint)
+            }
+        }
+        return results
+    }
+}
+
+/// Positional argument builder for one statement inside a `PipelineBatch`.
++ class PipelineBatchQuery {
+    batch: PipelineBatch
+    statement: Statement
+    payload: ByteBuffer (.new(128))
+    arg_formats: Array[u8] (.{})
+    has_binary: bool (false)
+    count: uint (0)
+    error_msg: String ("")
+
+    fn record_format(fmt: u8) {
+        if fmt == FORMAT_BINARY {
+            if !this.has_binary {
+                this.has_binary = true
+                let prev = this.count - 1
+                let i: uint = 0
+                while i++ < prev : this.arg_formats.append(FORMAT_TEXT)
+            }
+            this.arg_formats.append(FORMAT_BINARY)
+        } else if this.has_binary {
+            this.arg_formats.append(FORMAT_TEXT)
+        }
+    }
+
+    /// Adds the next positional value.
+    + fn arg(value: $T) PipelineBatchQuery {
         this.count++
+        if this.error_msg.length > 0 : return this
+        let payload = this.payload
         #if T.$is_nullable
         if !isset(value) {
+            this.record_format(FORMAT_TEXT)
             payload.write_u32_be(u32.$max)
             return this
         }
         #end
         let data = value
         #if T.$is_type_of(String)
+        this.record_format(FORMAT_TEXT)
+        if data.length > MAX_WIRE_MESSAGE_LEN {
+            this.error_msg = "Parameter length exceeds PostgreSQL wire limit"
+            return this
+        }
         payload.write_u32_be(data.length.to(u32))
         payload.write(data)
         #elif T.$is_bool
+        this.record_format(FORMAT_TEXT)
         payload.write_u32_be(data ? 4 : 5)
         payload.write(data ? "true" : "false")
         #elif T.$is_integer || T.$is_float
-        let scratch = this.pipeline.con.querybuf
+        this.record_format(FORMAT_TEXT)
+        let scratch = this.batch.pipeline.con.querybuf
         scratch.clear()
         #if T.$is_integer
         scratch.write_int_ascii(data.to(int))
         #else
-        scratch.write_f64_ascii_shortest(data.to(f64))
+        write_float_pg(scratch, data.to(float))
         #end
         payload.write_u32_be(scratch.length.to(u32))
         payload.write(scratch)
         scratch.clear()
         #else
-        this.pipeline.con.write_param(payload, convert(data))
+        let v = convert(data)
+        this.record_format(v.type == TYPE.bytes ? FORMAT_BINARY : FORMAT_TEXT)
+        this.batch.pipeline.con.write_param(payload, v) ! {
+            this.error_msg = E.message
+        }
         #end
+        return this
+    }
+
+    /// Adds raw binary `bytea` bytes as the next positional argument.
+    + fn arg_bytes(data: local &[u8]) PipelineBatchQuery {
+        this.count++
+        if this.error_msg.length > 0 : return this
+        this.record_format(FORMAT_BINARY)
+        if data.length > MAX_WIRE_MESSAGE_LEN {
+            this.error_msg = "Parameter length exceeds PostgreSQL wire limit"
+            return this
+        }
+        let payload = this.payload
+        payload.write_u32_be(data.length.to(u32))
+        payload.write(data)
+        return this
+    }
+
+    /// Finalizes this statement into the parent `PipelineBatch` and returns the batch for chaining.
+    + fn done() PipelineBatch !Error {
+        let batch = this.batch
+        let pipeline = batch.pipeline
+        let statement = this.statement
+        if batch.ran : throw .error("The pipeline batch was already run", "", "", "", "")
+        if this.error_msg.length > 0 : throw .error(this.error_msg, "", "", "", "")
+        if pipeline.closed : throw .closed("The pipeline is closed" + (pipeline.failure.length > 0 ? ": " + pipeline.failure : ""))
+        if statement.closed : throw .closed("The statement is closed")
+        let expected = statement.names.length
+        if this.count != expected : throw .error("The statement takes %{expected} values, %{this.count} given", "", "", "", "")
+        if this.count > MAX_WIRE_PARAMS : throw .error("Too many query parameters (%{this.count}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        let formats = pipeline.result_formats(statement)
+        if formats.length > MAX_WIRE_PARAMS : throw .error("Too many result columns", "", "", "", "")
+
+        write_positional_bind_execute(batch.buf, statement.name, this.has_binary, this.arg_formats, this.count, this.payload, formats, false) !>
+        batch.stmts.append(statement)
+        batch.formats_list.append(formats)
+        return batch
+    }
+}
+
+fn write_positional_bind_execute(
+    out: ByteBuffer,
+    stmt_name: String,
+    has_binary: bool,
+    arg_formats: Array[u8],
+    param_count: uint,
+    param_payload: ByteBuffer,
+    result_formats: Array[u8],
+    with_sync: bool
+) !Error {
+    // Bind body size:
+    // 1 (portal \0) + stmt_name.length + 1 (\0)
+    // + 2 (param format count) + (has_binary ? arg_formats.length * 2 : 0)
+    // + 2 (param count) + param_payload.length
+    // + 2 (result format count) + result_formats.length * 2
+    let fmt_bytes: uint = has_binary ? arg_formats.length * 2 : 0
+    let body_len: uint = 1 + stmt_name.length + 1 + 2 + fmt_bytes + 2 + param_payload.length + 2 + result_formats.length * 2
+    if body_len > MAX_WIRE_MESSAGE_LEN - 4 {
+        throw .error("Bind message length exceeds PostgreSQL wire limit", "", "", "", "")
+    }
+    out.write_byte('B')
+    out.write_u32_be((body_len + 4).to(u32))
+    out.write_byte(0)
+    out.write(stmt_name)
+    out.write_byte(0)
+    if has_binary {
+        out.write_u16_be(arg_formats.length.to(u16))
+        each arg_formats as fmt : out.write_u16_be(fmt.to(u16))
+    } else {
+        out.write_u16_be(0)
+    }
+    out.write_u16_be(param_count.to(u16))
+    out.write(param_payload)
+    out.write_u16_be(result_formats.length.to(u16))
+    each result_formats as format : out.write_u16_be(format.to(u16))
+
+    // Execute unnamed portal, all rows
+    out.write_byte('E')
+    out.write_u32_be(9)
+    out.write_byte(0)
+    out.write_u32_be(0)
+    if with_sync {
+        out.write_byte('S')
+        out.write_u32_be(4)
+    }
+}
+
+/// A query of a prepared statement being built with `Pipeline.start`: add its values with
+/// `arg` / `arg_bytes`, in the order of the placeholders, then send it with `run`.
++ class PipelineQuery {
+    pipeline: Pipeline
+    statement: Statement
+    // Encoded parameter values so far
+    payload: ByteBuffer (.new(128))
+    arg_formats: Array[u8] (.{})
+    has_binary: bool (false)
+    count: uint (0)
+    ran: bool (false)
+    error_msg: String ("")
+
+    fn record_format(fmt: u8) {
+        if fmt == FORMAT_BINARY {
+            if !this.has_binary {
+                this.has_binary = true
+                let prev = this.count - 1
+                let i: uint = 0
+                while i++ < prev : this.arg_formats.append(FORMAT_TEXT)
+            }
+            this.arg_formats.append(FORMAT_BINARY)
+        } else if this.has_binary {
+            this.arg_formats.append(FORMAT_TEXT)
+        }
+    }
+
+    /// Adds the value of the next placeholder: an integer, float, bool, `String`, null for a
+    /// nullable type, or anything `postgres.convert` takes. Returns the query, for chaining.
+    + fn arg(value: $T) PipelineQuery {
+        this.count++
+        if this.error_msg.length > 0 : return this
+        let payload = this.payload
+        #if T.$is_nullable
+        if !isset(value) {
+            this.record_format(FORMAT_TEXT)
+            payload.write_u32_be(u32.$max)
+            return this
+        }
+        #end
+        let data = value
+        #if T.$is_type_of(String)
+        this.record_format(FORMAT_TEXT)
+        if data.length > MAX_WIRE_MESSAGE_LEN {
+            this.error_msg = "Parameter length exceeds PostgreSQL wire limit"
+            return this
+        }
+        payload.write_u32_be(data.length.to(u32))
+        payload.write(data)
+        #elif T.$is_bool
+        this.record_format(FORMAT_TEXT)
+        payload.write_u32_be(data ? 4 : 5)
+        payload.write(data ? "true" : "false")
+        #elif T.$is_integer || T.$is_float
+        this.record_format(FORMAT_TEXT)
+        let scratch = this.pipeline.con.querybuf
+        scratch.clear()
+        #if T.$is_integer
+        scratch.write_int_ascii(data.to(int))
+        #else
+        write_float_pg(scratch, data.to(float))
+        #end
+        payload.write_u32_be(scratch.length.to(u32))
+        payload.write(scratch)
+        scratch.clear()
+        #else
+        let v = convert(data)
+        this.record_format(v.type == TYPE.bytes ? FORMAT_BINARY : FORMAT_TEXT)
+        this.pipeline.con.write_param(payload, v) ! {
+            this.error_msg = E.message
+        }
+        #end
+        return this
+    }
+
+    /// Adds raw binary `bytea` bytes as the next placeholder without hex expansion.
+    + fn arg_bytes(data: local &[u8]) PipelineQuery {
+        this.count++
+        if this.error_msg.length > 0 : return this
+        this.record_format(FORMAT_BINARY)
+        if data.length > MAX_WIRE_MESSAGE_LEN {
+            this.error_msg = "Parameter length exceeds PostgreSQL wire limit"
+            return this
+        }
+        let payload = this.payload
+        payload.write_u32_be(data.length.to(u32))
+        payload.write(data)
         return this
     }
 
@@ -377,32 +904,30 @@ use valk.mem
         let pipeline = this.pipeline
         let statement = this.statement
         let count = this.count
-        pipeline.idle_queries.append(this)
+        let err_msg = this.error_msg
+        defer {
+            this.payload.clear()
+            this.arg_formats.clear()
+            if pipeline.idle_queries.length < MAX_IDLE_PIPELINE_QUERIES && this.payload.size <= MAX_RETAINED_QUERY_BYTES {
+                pipeline.idle_queries.append(this)
+            }
+        }
+        if err_msg.length > 0 : throw .error(err_msg, "", "", "", "")
         if pipeline.closed : throw .closed("The pipeline is closed" + (pipeline.failure.length > 0 ? ": " + pipeline.failure : ""))
         if statement.closed : throw .closed("The statement is closed")
         let expected = statement.names.length
         if count != expected : throw .error("The statement takes " + expected + " values, " + count + " given", "", "", "", "")
+        if count > MAX_WIRE_PARAMS : throw .error("Too many query parameters (%{count}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
         let formats = pipeline.result_formats(statement)
-        let payload = this.payload
-        payload.write_u16_be(formats.length.to(u16))
-        each formats as format : payload.write_u16_be(format.to(u16))
-        let out = pipeline.out
-        out.write_byte('B')
-        out.write_u32_be((payload.length + 4).to(u32))
-        out.write(payload)
-        // Execute the unnamed portal, all rows, then Sync
-        out.write_byte('E')
-        out.write_u32_be(9)
-        out.write_byte(0)
-        out.write_u32_be(0)
-        out.write_byte('S')
-        out.write_u32_be(4)
+        if formats.length > MAX_WIRE_PARAMS : throw .error("Too many result columns", "", "", "", "")
+
+        write_positional_bind_execute(pipeline.out, statement.name, this.has_binary, this.arg_formats, count, this.payload, formats, true) !>
         return pipeline.submit(statement, formats) !>
     }
 }
 
 /// The rows and outcome of one `Pipeline.query`. Rows are read with `next_row` and the
-/// `col_*` methods, like on a connection.
+/// `col_*` methods, or with `fetch_row` / `fetch_one` / `fetch_all`, like on a connection.
 + class PipelineResult {
     pipeline: Pipeline
     statement: Statement
@@ -417,6 +942,9 @@ use valk.mem
     ~ affected_rows: uint (0)
     done: bool (false)
     failed: bool (false)
+    ends_with_sync: bool (true)
+    is_prepare: bool (false)
+    prep_param_count: uint (0)
     message: String ("")
     sqlstate: String ("")
     severity: String ("")
@@ -429,11 +957,17 @@ use valk.mem
     + fn release() {
         if !this.done : return
         this.done = false
-        this.rows.clear()
+        if this.rows.size > this.pipeline.max_retained_row_bytes {
+            this.rows = ByteBuffer.new(0)
+        } else {
+            this.rows.clear()
+        }
         this.col_offsets.clear()
         this.col_lengths.clear()
         this.read_pos = 0
-        this.pipeline.idle_results.append(this)
+        if this.pipeline.idle_results.length < this.pipeline.max_idle_results {
+            this.pipeline.idle_results.append(this)
+        }
     }
 
     fn reset(statement: Statement, formats: Array[u8]) {
@@ -447,6 +981,9 @@ use valk.mem
         this.affected_rows = 0
         this.done = false
         this.failed = false
+        this.ends_with_sync = true
+        this.is_prepare = false
+        this.prep_param_count = 0
         if this.message.length > 0 : this.message = ""
         if this.sqlstate.length > 0 : this.sqlstate = ""
         if this.severity.length > 0 : this.severity = ""
@@ -522,9 +1059,51 @@ use valk.mem
         return true
     }
 
+    /// Reads the next row into `row` (cleared first), keyed by column name. Returns false
+    /// when there are no more rows.
+    + fn fetch_row(row: Map[Value]) bool {
+        row.clear()
+        if !this.next_row() : return false
+        let count = this.col_count()
+        let i: uint = 0
+        while i < count {
+            row.set(this.col_name(i), this.col_value(i))
+            i++
+        }
+        return true
+    }
+
+    /// Fetches the next row as a `Map[Value]` and skips any remaining rows. Returns null when
+    /// there is no row.
+    + fn fetch_one() ?Map[Value] {
+        let row: Map[Value] = .{}
+        if !this.fetch_row(row) : return null
+        this.read_pos = this.rows.length
+        return row
+    }
+
+    /// Fetches every remaining row as an `Array[Map[Value]]`.
+    + fn fetch_all() Array[Map[Value]] {
+        let out = Array[Map[Value]]{}
+        while true {
+            let row: Map[Value] = .{}
+            if !this.fetch_row(row) : break
+            out.append(row)
+        }
+        return out
+    }
+
     /// Returns the number of columns.
     + fn col_count() uint {
         return this.statement.column_types.length
+    }
+    /// Returns the name of column `index`, or "" when there is no such column.
+    + fn col_name(index: uint) String {
+        return this.statement.column_names.get(index) !? ""
+    }
+    /// Returns the index of the column named `name`.
+    + fn col_index(name: String) uint !LookupError {
+        return this.statement.column_names.index_of(name) !>
     }
     /// Returns whether column `index` is NULL.
     + fn col_is_null(index: uint) bool {
@@ -546,18 +1125,77 @@ use valk.mem
         let lengths = this.col_lengths
         if index >= lengths.length : return 0
         let len = @ptrv(lengths.items(), uint, index)
-        if len == uint.$max || len == 0 : return 0
+        if len == uint.$max : return 0
         let formats = this.formats
         if index < formats.length && @ptrv(formats.items(), u8, index) == FORMAT_BINARY {
-            let s = binary_string(this.col_raw(index), this.col_type(index))
-            out.write(s)
-            return s.bytes
+            return write_binary_string(out, this.col_raw(index), this.col_type(index))
         }
+        if len == 0 : return 0
         let off = @ptrv(this.col_offsets.items(), uint, index)
         out.reserve(len)
         mem.copy_bytes(this.rows.data.@offset(off), out.data.@offset(out.length), len)
         out.skip(len)
         return len
+    }
+    /// Writes the text value of column `index` into any `io.Writer` and returns the bytes
+    /// written (0 for NULL).
+    + fn col_write_into(index: uint, out: io.Writer) uint !Error {
+        match out {
+            ByteBuffer as buf => return this.col_write(index, buf)
+            default => {}
+        }
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max : return 0
+        if this.col_binary(index) {
+            let scratch = ByteBuffer.new(32)
+            let n = write_binary_string(scratch, this.col_raw(index), this.col_type(index))
+            io.write_all(out, scratch) ! throw .error("Failed to write column bytes to writer", "", "", "", "")
+            return n
+        }
+        if len == 0 : return 0
+        let v = this.col_raw(index)
+        io.write_all(out, v) ! throw .error("Failed to write column bytes to writer", "", "", "", "")
+        return v.length
+    }
+    /// Appends the raw bytes of column `index` to `out` and returns the bytes written
+    /// (0 for NULL). For `bytea` columns, binary values are copied directly without hex
+    /// decoding, and text `\x...` values are decoded in place.
+    + fn col_bytes_into(index: uint, out: ByteBuffer) uint {
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max || len == 0 : return 0
+        let raw = this.col_raw(index)
+        let type = this.col_type(index)
+        if type == OID_BYTEA {
+            if this.col_binary(index) {
+                out.write(raw)
+                return raw.length
+            }
+            if raw.length >= 2 && raw[0] == '\\' && raw[1] == 'x' {
+                let before = out.length
+                if decode_hex_into(raw.view(2, raw.length - 2), out) {
+                    return out.length - before
+                }
+            }
+            out.write(raw)
+            return raw.length
+        }
+        return this.col_write(index, out)
+    }
+    /// Returns the raw bytes of column `index` (`bytea` decoded to raw bytes, "" for NULL).
+    + fn col_bytes(index: uint) String {
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max || len == 0 : return ""
+        let raw = this.col_raw(index)
+        let type = this.col_type(index)
+        if type == OID_BYTEA {
+            if this.col_binary(index) : return raw.to_string()
+            if raw.length >= 2 && raw[0] == '\\' && raw[1] == 'x' {
+                let out = ByteBuffer.new((raw.length - 2) >> 1)
+                if decode_hex_into(raw.view(2, raw.length - 2), out) : return out.to_string()
+            }
+            return raw.to_string()
+        }
+        return this.col_string(index)
     }
     /// Returns column `index` as a new string, "" for NULL.
     + fn col_string(index: uint) String {
@@ -565,11 +1203,12 @@ use valk.mem
         let lengths = this.col_lengths
         if index >= lengths.length : return ""
         let len = @ptrv(lengths.items(), uint, index)
-        if len == uint.$max || len == 0 : return ""
+        if len == uint.$max : return ""
         let formats = this.formats
         if index < formats.length && @ptrv(formats.items(), u8, index) == FORMAT_BINARY {
             return binary_string(this.col_raw(index), this.col_type(index))
         }
+        if len == 0 : return ""
         let off = @ptrv(this.col_offsets.items(), uint, index)
         return String.copy_from_ptr(this.rows.data.@offset(off), len)
     }
@@ -605,7 +1244,8 @@ use valk.mem
         if this.col_binary(index) : return binary_float(this.col_raw(index), this.col_type(index))
         return this.col_raw(index).to_float() !? 0
     }
-    /// Returns column `index` as a bool.
+    /// Returns column `index` as a bool: true for `t`, `true`, `yes`, `on` (case-insensitive)
+    /// and non-zero finite numbers.
     + fn col_bool(index: uint) bool {
         @unsafe
         let lengths = this.col_lengths
@@ -620,8 +1260,12 @@ use valk.mem
             if oid == OID_BOOL : return @ptrv(this.rows.data, u8, off) == 1
             return binary_bool(this.col_raw(index), oid)
         }
-        let c = @ptrv(this.rows.data, u8, off)
-        return c == 't' || c == 'T' || c == 'y' || c == 'Y' || (c >= '1' && c <= '9')
+        return parse_bool_bytes(this.col_raw(index))
+    }
+    /// Returns column `index` as a `Value`, typed by the column type like `fetch_row` does.
+    + fn col_value(index: uint) Value {
+        if this.col_is_null(index) : return Value.null()
+        return decode_field(this.col_raw(index), this.col_type(index), this.col_binary(index))
     }
     /// Returns the Postgres type OID of column `index`.
     + fn col_type(index: uint) uint {

@@ -6,12 +6,34 @@
     prefer
     /// Fail when the server does not support SSL. The certificate is not verified.
     require
-    /// Require SSL and verify the server certificate against the system CA store
+    /// Require SSL and verify the server certificate against the CA store, without
+    /// checking that the certificate matches the host name.
+    verify_ca
+    /// Require SSL and verify the server certificate against the CA store
     /// and the host name.
     verify_full
 }
 
-// Postgres type OIDs (pg_type.oid) used to convert text results into typed values
+/// How SCRAM-SHA-256 authentication uses TLS channel binding (`SCRAM-SHA-256-PLUS`).
++ enum ChannelBinding {
+    /// Never use channel binding.
+    disable
+    /// Use `SCRAM-SHA-256-PLUS` when SSL is active and the server advertises it (the default).
+    prefer
+    /// Require `SCRAM-SHA-256-PLUS` channel binding; fails when SSL is off or the server
+    /// does not advertise it.
+    require
+}
+
+/// Transaction isolation level for `Connection.begin_with`.
++ enum IsolationLevel {
+    read_uncommitted
+    read_committed
+    repeatable_read
+    serializable
+}
+
+// Postgres type OIDs (pg_type.oid) used to convert results into typed values
 value OID_BOOL (16)
 value OID_BYTEA (17)
 value OID_INT8 (20)
@@ -23,12 +45,23 @@ value OID_JSON (114)
 value OID_FLOAT4 (700)
 value OID_FLOAT8 (701)
 value OID_VARCHAR (1043)
+value OID_DATE (1082)
+value OID_TIMESTAMP (1114)
+value OID_TIMESTAMPTZ (1184)
 value OID_NUMERIC (1700)
+value OID_UUID (2950)
 value OID_JSONB (3802)
 
 // Protocol constants
 value PROTOCOL_VERSION (196608) // 3.0
 value SSL_REQUEST_CODE (80877103)
+value CANCEL_REQUEST_CODE (80877102)
+
+// Safety limits
+value DEFAULT_MAX_MESSAGE_SIZE (64 * 1024 * 1024) // 64 MiB
+value MAX_WIRE_MESSAGE_LEN (2147483647) // i32.$max (PG int32 length field)
+value MAX_WIRE_PARAMS (65535) // u16.$max (PG int16/uint16 param count)
+value MAX_SCRAM_ITERATIONS (1000000)
 
 // Authentication request codes (payload of an 'R' message)
 value AUTH_OK (0)
@@ -42,9 +75,6 @@ value AUTH_SASL_FINAL (12)
 value TRANS_IDLE ('I')
 value TRANS_IN_TRANSACTION ('T')
 value TRANS_FAILED ('E')
-value OID_DATE (1082)
-value OID_TIMESTAMP (1114)
-value OID_TIMESTAMPTZ (1184)
 
 // Result format codes (RowDescription / Bind)
 value FORMAT_TEXT (0)

@@ -1,15 +1,15 @@
 /// A statement prepared once on the server and run as often as needed, made by
-/// `Connection.prepare`.
+/// `Connection.prepare` or `Pipeline.prepare`.
 ///
-/// Its values go in by name, as with `Connection.query`, and its rows are read with the fetch
-/// methods of the connection. `close` releases it on the server; closing the connection
-/// releases them all.
+/// Its values go in by name (`query` / `run`) or positionally without allocating a map
+/// (`start().arg(...).query()` / `.run()`), and its rows are read with the fetch methods
+/// of the connection. `close` releases it on the server; closing the connection releases them all.
 ///
 /// ```valk
 /// let insert = con.prepare("INSERT INTO users (name, age) VALUES (:name, :age)") ! panic("%{E.message}")
 /// defer insert.close()
 /// each people as person {
-///     insert.run(.{ "name" => person.name, "age" => person.age }) ! panic("%{E.message}")
+///     insert.start().arg(person.name).arg(person.age).run() ! panic("%{E.message}")
 /// }
 /// ```
 + class Statement {
@@ -21,8 +21,11 @@
     names: Array[String]
     column_names: Array[String]
     column_types: Array[uint]
-    // Result formats per column, filled by the first `Pipeline.query`
+    // Result formats per column, filled by `Pipeline.result_formats`
     result_formats: Array[u8] (.{})
+    result_formats_gen: uint (uint.$max)
+    // Reused positional query builder for `Statement.start()`
+    idle_query: ?StatementQuery (null)
     ~ closed: bool (false)
 
     /// Runs the statement with `values` bound to its `:name` placeholders. Rows, if any, are
@@ -43,11 +46,207 @@
         return con.affected_rows
     }
 
+    /// Starts a positional execution of this statement without allocating a `Map` or `Value`
+    /// objects: chain `.arg(...)` / `.arg_bytes(...)` in placeholder order and finish with
+    /// `.query()` or `.run()`.
+    + fn start() StatementQuery {
+        let reused = this.idle_query
+        if isset(reused) {
+            this.idle_query = null
+            reused.reset()
+            return reused
+        }
+        return StatementQuery { statement: this }
+    }
+
     /// Releases the statement on the server. Running it afterwards throws `closed`.
     + fn close() {
         if this.closed : return
         this.closed = true
         this.con.close_prepared(this.name) _
+    }
+}
+
+/// A zero-map positional execution builder for `Statement.start()`: add values in placeholder
+/// order with `arg` / `arg_bytes`, then run with `query()` or `run()`.
++ class StatementQuery {
+    statement: Statement
+    payload: ByteBuffer (.new(128))
+    arg_formats: Array[u8] (.{})
+    has_binary: bool (false)
+    count: uint (0)
+    ran: bool (false)
+    error_msg: String ("")
+
+    fn reset() {
+        this.payload.clear()
+        this.arg_formats.clear()
+        this.has_binary = false
+        this.count = 0
+        this.ran = false
+        if this.error_msg.length > 0 : this.error_msg = ""
+    }
+
+    fn record_format(fmt: u8) {
+        if fmt == FORMAT_BINARY {
+            if !this.has_binary {
+                this.has_binary = true
+                let prev = this.count - 1
+                let i: uint = 0
+                while i++ < prev : this.arg_formats.append(FORMAT_TEXT)
+            }
+            this.arg_formats.append(FORMAT_BINARY)
+        } else if this.has_binary {
+            this.arg_formats.append(FORMAT_TEXT)
+        }
+    }
+
+    /// Adds the value of the next placeholder: an integer, float, bool, `String`, null for a
+    /// nullable type, or anything `postgres.convert` takes. Returns the query for chaining.
+    + fn arg(value: $T) StatementQuery {
+        this.count++
+        if this.error_msg.length > 0 : return this
+        let payload = this.payload
+        #if T.$is_nullable
+        if !isset(value) {
+            this.record_format(FORMAT_TEXT)
+            payload.write_u32_be(u32.$max)
+            return this
+        }
+        #end
+        let data = value
+        #if T.$is_type_of(String)
+        this.record_format(FORMAT_TEXT)
+        if data.length > MAX_WIRE_MESSAGE_LEN {
+            this.error_msg = "Parameter length exceeds PostgreSQL wire limit"
+            return this
+        }
+        payload.write_u32_be(data.length.to(u32))
+        payload.write(data)
+        #elif T.$is_bool
+        this.record_format(FORMAT_TEXT)
+        payload.write_u32_be(data ? 4 : 5)
+        payload.write(data ? "true" : "false")
+        #elif T.$is_integer || T.$is_float
+        this.record_format(FORMAT_TEXT)
+        let scratch = this.statement.con.querybuf
+        scratch.clear()
+        #if T.$is_integer
+        scratch.write_int_ascii(data.to(int))
+        #else
+        write_float_pg(scratch, data.to(float))
+        #end
+        payload.write_u32_be(scratch.length.to(u32))
+        payload.write(scratch)
+        scratch.clear()
+        #else
+        let v = convert(data)
+        this.record_format(v.type == TYPE.bytes ? FORMAT_BINARY : FORMAT_TEXT)
+        this.statement.con.write_param(payload, v) ! {
+            this.error_msg = E.message
+        }
+        #end
+        return this
+    }
+
+    /// Adds raw binary `bytea` bytes as the next placeholder without hex expansion.
+    + fn arg_bytes(data: local &[u8]) StatementQuery {
+        this.count++
+        if this.error_msg.length > 0 : return this
+        this.record_format(FORMAT_BINARY)
+        if data.length > MAX_WIRE_MESSAGE_LEN {
+            this.error_msg = "Parameter length exceeds PostgreSQL wire limit"
+            return this
+        }
+        let payload = this.payload
+        payload.write_u32_be(data.length.to(u32))
+        payload.write(data)
+        return this
+    }
+
+    /// Executes the statement on its connection; rows are then read with `next_row` or `fetch_*`.
+    + fn query() !Error {
+        if this.ran : throw .error("The statement query was already run", "", "", "", "")
+        this.ran = true
+        let stmt = this.statement
+        let con = stmt.con
+        let count = this.count
+        let err_msg = this.error_msg
+        defer {
+            this.payload.clear()
+            this.arg_formats.clear()
+            if this.payload.size <= 65536 && !isset(stmt.idle_query) {
+                stmt.idle_query = this
+            }
+        }
+        if err_msg.length > 0 : throw .error(err_msg, "", "", "", "")
+        if stmt.closed : throw .closed("The statement is closed")
+        let expected = stmt.names.length
+        if count != expected : throw .error("The statement takes %{expected} values, %{count} given", "", "", "", "")
+        if count > MAX_WIRE_PARAMS : throw .error("Too many query parameters (%{count}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        if stmt.column_names.length > MAX_WIRE_PARAMS : throw .error("Too many result columns", "", "", "", "")
+
+        con.begin_query() !>
+        con.column_names.append_many(stmt.column_names)
+        con.column_types.append_many(stmt.column_types)
+        con.column_count = stmt.column_names.length
+
+        let s = con.sender
+        s.clear()
+        s.write_byte(0)
+        s.write(stmt.name)
+        s.write_byte(0)
+        if this.has_binary {
+            s.write_u16_be(this.arg_formats.length.to(u16))
+            each this.arg_formats as fmt : s.write_u16_be(fmt.to(u16))
+        } else {
+            s.write_u16_be(0)
+        }
+        s.write_u16_be(count.to(u16))
+        s.write(this.payload)
+
+        let formats = con.column_formats
+        formats.clear()
+        s.write_u16_be(con.column_count.to(u16))
+        each con.column_types as type {
+            let format: u8 = con.binary_capable(type) ? FORMAT_BINARY : FORMAT_TEXT
+            formats.append(format)
+            s.write_u16_be(format.to(u16))
+        }
+        con.write_message('B') ! {
+            con.sender.clear()
+            con.packetbuf.clear()
+            con.reset_query_state()
+            throw E
+        }
+        s.write_byte(0)
+        s.write_u32_be(0)
+        con.write_message('E') ! {
+            con.sender.clear()
+            con.packetbuf.clear()
+            con.reset_query_state()
+            throw E
+        }
+        con.write_message('S') ! {
+            con.sender.clear()
+            con.packetbuf.clear()
+            con.reset_query_state()
+            throw E
+        }
+        if con.debug : println("Run prepared: " + stmt.sql)
+        con.send() ! {
+            con.reset_query_state()
+            throw E
+        }
+        con.read_bind_complete() !>
+    }
+
+    /// Executes the statement, discards any returned rows, and returns `affected_rows`.
+    + fn run() uint !Error {
+        let con = this.statement.con
+        this.query() !>
+        con.stop_query()
+        return con.affected_rows
     }
 }
 
@@ -69,6 +268,10 @@ extend Connection {
         this.begin_query() !>
         let names = Array[String]{}
         let text = number_names(sql, names)
+        if names.length > MAX_WIRE_PARAMS {
+            this.reset_query_state()
+            throw .error("Too many statement parameters (%{names.length}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        }
         this.prepared_counter++
         let name = "p" + this.prepared_counter
         if this.debug : println("Prepare: " + text)
@@ -80,13 +283,22 @@ extend Connection {
         s.write(text)
         s.write_byte(0)
         s.write_u16_be(0)
-        this.write_message('P')
+        this.write_message('P') ! {
+            this.reset_query_state()
+            throw E
+        }
         // Describe statement
         s.write_byte('S')
         s.write(name)
         s.write_byte(0)
-        this.write_message('D')
-        this.write_message('S')
+        this.write_message('D') ! {
+            this.reset_query_state()
+            throw E
+        }
+        this.write_message('S') ! {
+            this.reset_query_state()
+            throw E
+        }
         this.send() ! {
             this.reset_query_state()
             throw E
@@ -135,7 +347,12 @@ extend Connection {
         this.column_types.append_many(statement.column_types)
         this.column_count = statement.column_names.length
         if this.debug : println("Run prepared: " + statement.sql)
-        this.write_bind_execute(statement.name, true)
+        this.write_bind_execute(statement.name, true) ! {
+            this.sender.clear()
+            this.packetbuf.clear()
+            this.reset_query_state()
+            throw E
+        }
         this.send() ! {
             this.reset_query_state()
             throw E
@@ -151,8 +368,8 @@ extend Connection {
         s.write_byte('S')
         s.write(name)
         s.write_byte(0)
-        this.write_message('C')
-        this.write_message('S')
+        this.write_message('C') !>
+        this.write_message('S') !>
         this.send() !>
         this.recv() !>
         this.check_error() !>
@@ -161,28 +378,56 @@ extend Connection {
 }
 
 // Turns the `:name` placeholders of `query` into `$1`, `$2`, ..., a name used twice into the
-// same number, and adds the names to `names` in the order of their numbers. Quoted text,
-// comments and `::` casts are left alone.
+// same number, and adds the names to `names` in the order of their numbers. Quoted text
+// (including E'...' escape strings), dollar quotes, comments (including nested block comments)
+// and `::` casts are left alone.
 fn number_names(query: String, names: Array[String]) String {
     if !query.contains_byte(':') : return query
     let out = ByteBuffer.new(query.length + 8)
     let i: uint = 0
     let len = query.length
     while i < len {
+        let pos = i
         let ch = query[i++]
+        if is_escape_string_start(query, pos) {
+            out.write_byte(ch)
+            out.write_byte(query[i++])
+            while i < len {
+                let qch = query[i++]
+                out.write_byte(qch)
+                if qch == '\\' && i < len {
+                    out.write_byte(query[i++])
+                    continue
+                }
+                if qch == '\'' {
+                    if i < len && query[i] == '\'' {
+                        out.write_byte(query[i++])
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
         if ch == '\'' || ch == '"' {
             out.write_byte(ch)
             while i < len {
                 let qch = query[i++]
                 out.write_byte(qch)
-                if qch == ch : break
+                if qch == ch {
+                    if i < len && query[i] == ch {
+                        out.write_byte(query[i++])
+                        continue
+                    }
+                    break
+                }
             }
             continue
         }
         if ch == '$' {
-            let end = dollar_quote_end(query, i - 1)
+            let end = dollar_quote_end(query, pos)
             if end > 0 {
-                out.write(query.view(i - 1, end - (i - 1)))
+                out.write(query.view(pos, end - pos))
                 i = end
                 continue
             }
@@ -191,9 +436,8 @@ fn number_names(query: String, names: Array[String]) String {
             while i < len && query[i] != '\n' : out.write_byte(query[i++])
             continue
         } else if ch == '/' && i < len && query[i] == '*' {
-            let close = query.index_of("*/", i + 1) !? len
-            let end = close + 2 > len ? len : close + 2
-            out.write(query.view(i - 1, end - (i - 1)))
+            let end = block_comment_end(query, pos)
+            out.write(query.view(pos, end - pos))
             i = end
             continue
         } else if ch == ':' {

@@ -4,6 +4,180 @@ use valk.io
 value COPY_CHUNK (65536)
 value COPY_SEND (262144)
 
+/// Streaming writer for bulk loading rows into PostgreSQL via `Connection.begin_copy_rows`.
+///
+/// Streams rows directly over `COPY ... FROM STDIN` in chunked `CopyData` frames without
+/// materializing all rows in memory. Write rows either one complete row at a time with
+/// `write_row`, or cell-by-cell with `write_value` / `write_null` / `write_bytes` + `end_row`,
+/// then call `finish()` (or `abort()` to discard everything sent so far).
+///
+/// ```valk
+/// let writer = con.begin_copy_rows("users", .{ "name", "age" }) ! panic("%{E.message}")
+/// each 0 .. 10000 as i {
+///     writer.write_value("user " + i) !>
+///     writer.write_value(i) !>
+///     writer.end_row() !>
+/// }
+/// let count = writer.finish() ! panic("%{E.message}")
+/// ```
++ class CopyWriter {
+    con: Connection
+    column_count: uint
+    col_pos: uint (0)
+    /// Number of complete rows written so far.
+    ~ row_count: uint (0)
+    /// Whether `finish()` or `abort()` has already completed.
+    ~ finished: bool (false)
+
+    /// Writes one value into the current row, returning this writer for chaining.
+    ///
+    /// Throws `error` if the writer is already finished or the row exceeds the column count.
+    + fn write_value(value: $T) CopyWriter !Error {
+        if this.finished : throw .closed("The copy writer is already finished")
+        if this.col_pos >= this.column_count {
+            this.abort("Too many values in row") _
+            throw .error("Row %{this.row_count} has more than %{this.column_count} values", "", "", "", "")
+        }
+        let s = this.con.sender
+        if this.col_pos > 0 : s.write_byte('\t')
+        this.col_pos++
+        #if T.$is_nullable
+        if !isset(value) {
+            s.write("\\N")
+            return this
+        }
+        #end
+        let data = value
+        #if T.$is_type_of(String)
+        write_copy_escaped(s, data)
+        #elif T.$is_bool
+        s.write(data ? "t" : "f")
+        #elif T.$is_integer
+        s.write_int_ascii(data.to(int))
+        #elif T.$is_float
+        write_float_pg(s, data.to(float))
+        #else
+        write_copy_value(s, convert(data))
+        #end
+        return this
+    }
+
+    /// Writes a SQL `NULL` (`\N`) into the current row.
+    + fn write_null() CopyWriter !Error {
+        if this.finished : throw .closed("The copy writer is already finished")
+        if this.col_pos >= this.column_count {
+            this.abort("Too many values in row") _
+            throw .error("Row %{this.row_count} has more than %{this.column_count} values", "", "", "", "")
+        }
+        let s = this.con.sender
+        if this.col_pos > 0 : s.write_byte('\t')
+        this.col_pos++
+        s.write("\\N")
+        return this
+    }
+
+    /// Writes raw `bytea` bytes into the current row directly in hex-escaped COPY format.
+    + fn write_bytes(data: local &[u8]) CopyWriter !Error {
+        if this.finished : throw .closed("The copy writer is already finished")
+        if this.col_pos >= this.column_count {
+            this.abort("Too many values in row") _
+            throw .error("Row %{this.row_count} has more than %{this.column_count} values", "", "", "", "")
+        }
+        let s = this.con.sender
+        if this.col_pos > 0 : s.write_byte('\t')
+        this.col_pos++
+        s.write("\\\\x")
+        write_hex_lower(s, data)
+        return this
+    }
+
+    /// Completes the current row and flushes buffered `CopyData` chunks when ready.
+    + fn end_row() !Error {
+        if this.finished : throw .closed("The copy writer is already finished")
+        if this.col_pos != this.column_count {
+            let got = this.col_pos
+            this.abort("A row has the wrong number of values") _
+            throw .error("Row %{this.row_count} has %{got} values for %{this.column_count} columns", "", "", "", "")
+        }
+        let con = this.con
+        let s = con.sender
+        s.write_byte('\n')
+        this.col_pos = 0
+        this.row_count++
+        if s.length >= COPY_CHUNK {
+            con.write_message('d') ! {
+                this.finished = true
+                throw E
+            }
+            if con.packetbuf.length >= COPY_SEND {
+                con.send() ! {
+                    this.finished = true
+                    throw E
+                }
+            }
+        }
+    }
+
+    /// Writes one complete row of `values` into the COPY stream.
+    + fn write_row(values: Array[?Value]) !Error {
+        if this.finished : throw .closed("The copy writer is already finished")
+        if this.col_pos != 0 {
+            this.abort("Cannot write a complete row while another row is in progress") _
+            throw .error("Cannot call write_row() while a partial row is in progress", "", "", "", "")
+        }
+        if values.length != this.column_count {
+            this.abort("A row has the wrong number of values") _
+            throw .error("Row %{this.row_count} has %{values.length} values for %{this.column_count} columns", "", "", "", "")
+        }
+        let con = this.con
+        let s = con.sender
+        each values as value, i {
+            if i > 0 : s.write_byte('\t')
+            write_copy_value(s, value)
+        }
+        s.write_byte('\n')
+        this.row_count++
+        if s.length >= COPY_CHUNK {
+            con.write_message('d') ! {
+                this.finished = true
+                throw E
+            }
+            if con.packetbuf.length >= COPY_SEND {
+                con.send() ! {
+                    this.finished = true
+                    throw E
+                }
+            }
+        }
+    }
+
+    /// Finishes the COPY operation (`CopyDone`), commits the rows, and returns the server's
+    /// copied row count.
+    + fn finish() uint !Error {
+        if this.finished : throw .closed("The copy writer is already finished")
+        if this.col_pos != 0 {
+            let got = this.col_pos
+            this.abort("Incomplete row at finish") _
+            throw .error("Row %{this.row_count} has %{got} values for %{this.column_count} columns", "", "", "", "")
+        }
+        this.finished = true
+        let con = this.con
+        if con.sender.length > 0 : con.write_message('d') !>
+        return con.finish_copy_in() !>
+    }
+
+    /// Cancels the COPY operation (`CopyFail`), discarding every row sent so far and leaving
+    /// the connection usable.
+    + fn abort(reason: String ("Copy aborted")) !Error {
+        if this.finished : return
+        this.finished = true
+        this.col_pos = 0
+        this.con.sender.clear()
+        this.con.packetbuf.clear()
+        this.con.abort_copy(reason) !>
+    }
+}
+
 extend Connection {
     /// Runs a `COPY ... FROM STDIN` statement and sends it everything `data` reads, such as a
     /// CSV file. Returns the number of rows copied.
@@ -27,10 +201,39 @@ extend Connection {
             }
             if count == 0 : break
             this.sender.write(buf.view(0, count))
-            this.write_message('d')
+            this.write_message('d') !>
             if this.packetbuf.length >= COPY_SEND : this.send() !>
         }
         return this.finish_copy_in() !>
+    }
+
+    /// Runs a `COPY ... FROM STDIN` statement and sends raw bytes from `data` directly in
+    /// chunked `CopyData` frames without allocating a `ByteReader`. Returns the rows copied.
+    + fn copy_in_bytes(statement: String, data: local &[u8]) uint !Error {
+        this.start_copy(statement, 'G') !>
+        let pos: uint = 0
+        let total = data.length
+        while pos < total {
+            let rem = total - pos
+            let chunk = rem > COPY_CHUNK ? COPY_CHUNK : rem
+            this.sender.write(data.view(pos, chunk))
+            this.write_message('d') !>
+            pos += chunk
+            if this.packetbuf.length >= COPY_SEND : this.send() !>
+        }
+        return this.finish_copy_in() !>
+    }
+
+    /// Starts a streaming `COPY table (columns...) FROM STDIN` session and returns a `CopyWriter`
+    /// so millions of rows can be streamed without materializing an `Array[Array[?Value]]`.
+    + fn begin_copy_rows(table: String, columns: Array[String]) CopyWriter !Error {
+        if columns.length == 0 : throw .error("COPY requires at least one column", "", "", "", "")
+        let statement = build_copy_rows_sql(table, columns)
+        this.start_copy(statement, 'G') !>
+        return CopyWriter {
+            con: this
+            column_count: columns.length
+        }
     }
 
     /// Runs a `COPY ... TO STDOUT` statement and writes what the server sends to `out`, such
@@ -93,39 +296,11 @@ extend Connection {
     /// con.copy_rows("users", .{ "name", "age" }, .{ .{ "Ada", 36 }, .{ "Bob", null } }) ! panic("%{E.message}")
     /// ```
     + fn copy_rows(table: String, columns: Array[String], rows: Array[Array[?Value]]) uint !Error {
-        let statement = ByteBuffer.new(64)
-        statement.write("COPY ")
-        each table.split(".") as part, i {
-            if i > 0 : statement.write_byte('.')
-            write_identifier(statement, part)
+        let writer = this.begin_copy_rows(table, columns) !>
+        each rows as row {
+            writer.write_row(row) !>
         }
-        statement.write(" (")
-        each columns as column, i {
-            if i > 0 : statement.write(", ")
-            write_identifier(statement, column)
-        }
-        statement.write(") FROM STDIN")
-        this.start_copy(statement.to_string(), 'G') !>
-
-        let s = this.sender
-        each rows as row, index {
-            if row.length != columns.length {
-                s.clear()
-                this.abort_copy("A row has the wrong number of values") !>
-                throw .error("Row %{index} has %{row.length} values for %{columns.length} columns", "", "", "", "")
-            }
-            each row as value, i {
-                if i > 0 : s.write_byte('\t')
-                write_copy_value(s, value)
-            }
-            s.write_byte('\n')
-            if s.length >= COPY_CHUNK {
-                this.write_message('d')
-                if this.packetbuf.length >= COPY_SEND : this.send() !>
-            }
-        }
-        if s.length > 0 : this.write_message('d')
-        return this.finish_copy_in() !>
+        return writer.finish() !>
     }
 
     // Sends the statement and reads up to the answer that starts the copy: 'G' for data going
@@ -157,7 +332,7 @@ extend Connection {
 
     fn finish_copy_in() uint !Error {
         // CopyDone
-        this.write_message('c')
+        this.write_message('c') !>
         this.send() !>
         while true {
             this.recv() !>
@@ -181,17 +356,43 @@ extend Connection {
         s.clear()
         s.write(reason)
         s.write_byte(0)
-        this.write_message('f')
+        this.write_message('f') !>
         this.send() !>
         this.reset_query_state()
         this.wait_ready() !>
     }
 }
 
+fn build_copy_rows_sql(table: String, columns: Array[String]) String {
+    let statement = ByteBuffer.new(64)
+    statement.write("COPY ")
+    each table.split(".") as part, i {
+        if i > 0 : statement.write_byte('.')
+        write_identifier(statement, part)
+    }
+    statement.write(" (")
+    each columns as column, i {
+        if i > 0 : statement.write(", ")
+        write_identifier(statement, column)
+    }
+    statement.write(") FROM STDIN")
+    return statement.to_string()
+}
+
 fn write_identifier(out: ByteBuffer, name: String) {
     out.write_byte('"')
     out.write(name.replace("\"", "\"\""))
     out.write_byte('"')
+}
+
+fn write_copy_escaped(out: ByteBuffer, text: String) {
+    each text as ch {
+        if ch == '\\' : out.write("\\\\")
+        else if ch == '\t' : out.write("\\t")
+        else if ch == '\n' : out.write("\\n")
+        else if ch == '\r' : out.write("\\r")
+        else : out.write_byte(ch)
+    }
 }
 
 // A value in the text format of COPY: `\N` for NULL, and backslash, tab and line breaks escaped
@@ -210,18 +411,17 @@ fn write_copy_value(out: ByteBuffer, value: ?Value) {
         return
     }
     if type == TYPE.float {
-        out.write_f64_ascii_shortest(value.float_value.to(f64))
+        write_float_pg(out, value.float_value)
         return
     }
     if type == TYPE.bool {
         out.write(value.bool_value ? "t" : "f")
         return
     }
-    each value.to_string() as ch {
-        if ch == '\\' : out.write("\\\\")
-        else if ch == '\t' : out.write("\\t")
-        else if ch == '\n' : out.write("\\n")
-        else if ch == '\r' : out.write("\\r")
-        else : out.write_byte(ch)
+    if type == TYPE.bytes {
+        out.write("\\\\x")
+        write_hex_lower(out, value.string_value)
+        return
     }
+    write_copy_escaped(out, value.to_string())
 }

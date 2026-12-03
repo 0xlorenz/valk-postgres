@@ -5,7 +5,7 @@ extend Connection {
         let s = this.sender
         s.write(this.password)
         s.write_byte(0)
-        this.write_message('p')
+        this.write_message('p') !>
         this.send() !>
     }
 
@@ -17,40 +17,69 @@ extend Connection {
         s.write("md5")
         s.write(outer)
         s.write_byte(0)
-        this.write_message('p')
+        this.write_message('p') !>
         this.send() !>
     }
 
-    // SCRAM-SHA-256 (RFC 5802 / RFC 7677) without channel binding
+    // SCRAM-SHA-256 / SCRAM-SHA-256-PLUS (RFC 5802 / RFC 7677 / RFC 5929)
     fn sasl_auth() !Error {
         let r = this.reader
         // Mechanisms offered by the server, terminated by an empty name
         let has_scram = false
+        let has_scram_plus = false
         while true {
             let mechanism = r.read_cstring()
             if mechanism == "" : break
             if mechanism == "SCRAM-SHA-256" : has_scram = true
+            else if mechanism == "SCRAM-SHA-256-PLUS" : has_scram_plus = true
         }
-        if !has_scram : throw .unsupported("The server offers no supported SASL mechanism (only SCRAM-SHA-256 is supported)")
+
+        let use_plus = false
+        let cert_hash = ""
+        if this.channel_binding != ChannelBinding.disable && this.ssl_active && has_scram_plus {
+            let ssl = this.con.ssl
+            if isset(ssl) {
+                let hex = ssl.peer_certificate_sha256() !? ""
+                if hex.bytes == 64 {
+                    let decoded = crypto.hex_decode(hex) !? ""
+                    if decoded.bytes == 32 {
+                        cert_hash = decoded
+                        use_plus = true
+                    }
+                }
+            }
+        }
+        if this.channel_binding == ChannelBinding.require && !use_plus {
+            if !this.ssl_active : throw .auth("SCRAM channel binding requires an SSL connection", "", "", "", "")
+            if !has_scram_plus : throw .auth("The server does not advertise SCRAM-SHA-256-PLUS channel binding", "", "", "", "")
+            throw .auth("Unable to compute TLS server certificate hash for SCRAM-SHA-256-PLUS", "", "", "", "")
+        }
+        if !use_plus && !has_scram {
+            throw .unsupported("The server offers no supported SASL mechanism (only SCRAM-SHA-256 and SCRAM-SHA-256-PLUS are supported)")
+        }
 
         let sha256 = crypto.HashAlgorithm.sha256
+        let mechanism_name = use_plus ? "SCRAM-SHA-256-PLUS" : "SCRAM-SHA-256"
+        let gs2_header = use_plus ? "p=tls-server-end-point,," : "n,,"
+        let c_attr = use_plus ? crypto.base64_encode(gs2_header + cert_hash) : "biws" // biws = base64("n,,")
 
         // Client first message. The user name is taken from the startup message, so it stays empty here
         let nonce = crypto.base64_encode(crypto.random_bytes(18))
         let client_first_bare = "n=,r=" + nonce
-        let client_first = "n,," + client_first_bare
+        let client_first = gs2_header + client_first_bare
         let s = this.sender
-        s.write("SCRAM-SHA-256")
+        s.write(mechanism_name)
         s.write_byte(0)
         s.write_u32_be(client_first.length.to(u32))
         s.write(client_first)
-        this.write_message('p')
+        this.write_message('p') !>
         this.send() !>
 
         // Server first message: r=<nonce>,s=<salt>,i=<iterations>
         this.recv() !>
         this.check_error(false) !>
         if this.msg_type != 'R' : this.unexpected() !>
+        if r.remaining().length < 4 : throw .protocol("Truncated SASL continue message from the server")
         if r.read_u32_be() != AUTH_SASL_CONTINUE : throw .protocol("Expected a SASL continue message from the server")
         let server_first = r.read_remaining_string()
         let server_nonce = ""
@@ -61,19 +90,25 @@ extend Connection {
             else if part.starts_with("s=") : salt_b64 = part.range(2, part.length - 2)
             else if part.starts_with("i=") : iterations = part.range(2, part.length - 2).to_uint() !? 0
         }
-        if !server_nonce.starts_with(nonce) : throw .auth("The SCRAM server nonce does not start with the client nonce", "", "", "", "")
+        if !server_nonce.starts_with(nonce) || server_nonce.length <= nonce.length {
+            throw .auth("The SCRAM server nonce is invalid", "", "", "", "")
+        }
         if salt_b64 == "" || iterations == 0 : throw .protocol("Invalid SCRAM server first message")
+        if iterations > MAX_SCRAM_ITERATIONS {
+            throw .protocol("SCRAM iteration count (%{iterations}) exceeds maximum allowed (%{MAX_SCRAM_ITERATIONS})")
+        }
         let salt = crypto.base64_decode(salt_b64) ! throw .protocol("Invalid SCRAM salt")
 
         // Keys
         let salted_password = crypto.pbkdf2(this.password, sha256, salt, iterations, 32) ! throw .auth("Failed to derive the SCRAM password", "", "", "", "")
         let client_key = crypto.Hmac.sign("Client Key", sha256, salted_password)
         let stored_key = crypto.hash(client_key, sha256)
-        let client_final_bare = "c=biws,r=" + server_nonce // biws = base64("n,,")
+        let client_final_bare = "c=" + c_attr + ",r=" + server_nonce
         let auth_message = client_first_bare + "," + server_first + "," + client_final_bare
         let client_signature = crypto.Hmac.sign(auth_message, sha256, stored_key)
         let proof = this.querybuf
         proof.clear()
+        defer { proof.clear() }
         let i: uint = 0
         while i < client_key.length {
             proof.write_byte(client_key[i] ^ client_signature[i])
@@ -84,14 +119,14 @@ extend Connection {
         s.write(client_final_bare)
         s.write(",p=")
         s.write(crypto.base64_encode(proof))
-        proof.clear()
-        this.write_message('p')
+        this.write_message('p') !>
         this.send() !>
 
         // Server final message: v=<signature> or e=<error>
         this.recv() !>
         this.check_error(false) !>
         if this.msg_type != 'R' : this.unexpected() !>
+        if r.remaining().length < 4 : throw .protocol("Truncated SASL final message from the server")
         if r.read_u32_be() != AUTH_SASL_FINAL : throw .protocol("Expected a SASL final message from the server")
         let server_final = r.read_remaining_string()
         if server_final.starts_with("e=") : throw .auth("SCRAM authentication failed: " + server_final.range(2, server_final.length - 2), "", "", "", "")
@@ -100,5 +135,6 @@ extend Connection {
         let server_signature = crypto.Hmac.sign(auth_message, sha256, server_key)
         let expected = "v=" + crypto.base64_encode(server_signature)
         if !crypto.constant_time_equals(expected, server_final) : throw .auth("The SCRAM server signature is invalid", "", "", "", "")
+        if use_plus : this.channel_binding_used = true
     }
 }

@@ -1,7 +1,7 @@
 // Binary result format. Prepared statements that are executed again (so their column types
 // are known) ask for binary values where this file can turn them back into exactly the
-// text the server would have sent: integers, float8, bools and, with an ISO DateStyle,
-// dates and timestamps (timestamptz only in the UTC time zone).
+// text the server would have sent: integers, float8, bools, bytea, uuid and, with an ISO
+// DateStyle, dates and timestamps (timestamptz only in the UTC time zone).
 
 value PG_EPOCH_DAYS (10957) // 2000-01-01 counted from 1970-01-01
 value USEC_PER_DAY (86400000000)
@@ -14,6 +14,7 @@ extend Connection {
     fn binary_capable(type: uint) bool {
         if type == OID_INT2 || type == OID_INT4 || type == OID_INT8 || type == OID_OID : return true
         if type == OID_FLOAT8 || type == OID_BOOL : return true
+        if type == OID_BYTEA || type == OID_UUID : return true
         // float4 stays text: its binary value widened to a float differs from the parsed text
         if type == OID_DATE || type == OID_TIMESTAMP : return this.iso_datestyle()
         if type == OID_TIMESTAMPTZ : return this.iso_datestyle() && this.utc_timezone()
@@ -33,6 +34,7 @@ extend Connection {
 // Converts a column into a Value: text fields by column type, binary fields by decoding
 fn decode_field(field: &[u8], type: uint, binary: bool) Value {
     if !binary : return convert_field(field, type)
+    if type == OID_BYTEA : return Value { type: TYPE.bytes, string_value: field.to_string() }
     if type == OID_INT2 || type == OID_INT4 || type == OID_INT8 || type == OID_OID : return binary_int(field, type)
     if type == OID_FLOAT4 || type == OID_FLOAT8 : return binary_float(field, type)
     if type == OID_BOOL : return binary_bool(field, type)
@@ -104,18 +106,169 @@ fn binary_float(field: &[u8], type: uint) float {
 
 fn binary_bool(field: &[u8], type: uint) bool {
     if type == OID_BOOL : return field.length > 0 && field[0] == 1
-    if type == OID_FLOAT4 || type == OID_FLOAT8 : return binary_float(field, type) != 0
+    if type == OID_FLOAT4 || type == OID_FLOAT8 {
+        let f = binary_float(field, type)
+        return f != 0 && !f.is_nan()
+    }
     return binary_int(field, type) != 0
+}
+
+// Parses text bytes as a bool consistently across Value.to_bool, Connection.col_bool, and PipelineResult.col_bool
+fn parse_bool_bytes(v: local &[u8]) bool {
+    let len = v.length
+    if len == 0 : return false
+    let c = v[0]
+    if len == 1 {
+        return c == 't' || c == 'T' || c == '1'
+    }
+    if len == 2 {
+        if (c | 0x20) == 'o' && (v[1] | 0x20) == 'n' : return true
+    } else if len == 3 {
+        if (c | 0x20) == 'y' && (v[1] | 0x20) == 'e' && (v[2] | 0x20) == 's' : return true
+    } else if len == 4 {
+        if (c | 0x20) == 't' && (v[1] | 0x20) == 'r' && (v[2] | 0x20) == 'u' && (v[3] | 0x20) == 'e' : return true
+    }
+    if c.is_number() || c == '-' || c == '+' || c == '.' {
+        let f = v.to_float() ! return false
+        return f != 0 && !f.is_nan()
+    }
+    return false
+}
+
+// Formats a float matching PostgreSQL text output (`NaN`, `Infinity`, `-Infinity`, shortest decimal)
+fn format_float_pg(f: float) String {
+    if f.is_nan() : return "NaN"
+    if f.is_infinite() : return f < 0 ? "-Infinity" : "Infinity"
+    return f.to_shortest_string()
+}
+
+fn write_float_pg(out: ByteBuffer, f: float) {
+    if f.is_nan() {
+        out.write("NaN")
+        return
+    }
+    if f.is_infinite() {
+        out.write(f < 0 ? "-Infinity" : "Infinity")
+        return
+    }
+    out.write_f64_ascii_shortest(f.to(f64))
+}
+
+fn hex_nibble_char(n: u8) u8 $inline {
+    return n < 10 ? ('0' + n) : ('a' + (n - 10))
+}
+
+fn write_hex_lower(out: ByteBuffer, data: local &[u8]) {
+    let len = data.length
+    if len == 0 : return
+    out.reserve(len * 2)
+    let i: uint = 0
+    while i < len {
+        let b = data[i++]
+        out.write_byte(hex_nibble_char(b >> 4))
+        out.write_byte(hex_nibble_char(b & 0x0F))
+    }
+}
+
+fn hex_nibble_val(c: u8) u8 $inline {
+    if c >= '0' && c <= '9' : return c - '0'
+    if c >= 'a' && c <= 'f' : return 10 + (c - 'a')
+    if c >= 'A' && c <= 'F' : return 10 + (c - 'A')
+    return 0xFF
+}
+
+// Decodes hex bytes into `out`; returns false if `hex` has odd length or non-hex bytes
+fn decode_hex_into(hex: local &[u8], out: ByteBuffer) bool {
+    let len = hex.length
+    if (len & 1) != 0 : return false
+    let i: uint = 0
+    while i < len {
+        if hex_nibble_val(hex[i]) == 0xFF : return false
+        i++
+    }
+    out.reserve(len >> 1)
+    i = 0
+    while i < len {
+        let hi = hex_nibble_val(hex[i])
+        let lo = hex_nibble_val(hex[i + 1])
+        out.write_byte((hi << 4) | lo)
+        i += 2
+    }
+    return true
+}
+
+// Writes 16-byte UUID in canonical PostgreSQL lowercase form: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+fn write_uuid(out: ByteBuffer, field: local &[u8]) {
+    if field.length != 16 {
+        out.write(field)
+        return
+    }
+    out.reserve(36)
+    let i: uint = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 : out.write_byte('-')
+        let b = field[i++]
+        out.write_byte(hex_nibble_char(b >> 4))
+        out.write_byte(hex_nibble_char(b & 0x0F))
+    }
+}
+
+// Formats a binary-protocol field directly into `out` without allocating an intermediate String.
+// Returns the number of bytes appended to `out`.
+fn write_binary_string(out: ByteBuffer, field: &[u8], type: uint) uint {
+    let before = out.length
+    if type == OID_BOOL {
+        out.write_byte(binary_bool(field, type) ? 't' : 'f')
+    } else if type == OID_FLOAT4 || type == OID_FLOAT8 {
+        write_float_pg(out, binary_float(field, type))
+    } else if type == OID_DATE {
+        write_date_text(out, binary_int(field, type))
+    } else if type == OID_TIMESTAMP {
+        write_timestamp_text(out, binary_int(field, type), false)
+    } else if type == OID_TIMESTAMPTZ {
+        write_timestamp_text(out, binary_int(field, type), true)
+    } else if type == OID_BYTEA {
+        out.write("\\x")
+        write_hex_lower(out, field)
+    } else if type == OID_UUID {
+        write_uuid(out, field)
+    } else {
+        out.write_int_ascii(binary_int(field, type))
+    }
+    return out.length - before
 }
 
 // The text the server would have sent for the field
 fn binary_string(field: &[u8], type: uint) String {
     if type == OID_BOOL : return binary_bool(field, type) ? "t" : "f"
-    if type == OID_FLOAT4 || type == OID_FLOAT8 : return binary_float(field, type).to_shortest_string()
+    if type == OID_FLOAT4 || type == OID_FLOAT8 : return format_float_pg(binary_float(field, type))
     if type == OID_DATE : return format_date(binary_int(field, type))
     if type == OID_TIMESTAMP : return format_timestamp(binary_int(field, type), false)
     if type == OID_TIMESTAMPTZ : return format_timestamp(binary_int(field, type), true)
+    if type == OID_BYTEA {
+        let out = ByteBuffer.new(2 + field.length * 2)
+        out.write("\\x")
+        write_hex_lower(out, field)
+        return out.to_string()
+    }
+    if type == OID_UUID {
+        let out = ByteBuffer.new(36)
+        write_uuid(out, field)
+        return out.to_string()
+    }
     return binary_int(field, type).to(String)
+}
+
+fn write_date_text(out: ByteBuffer, days: int) {
+    if days == DATE_INFINITY {
+        out.write("infinity")
+        return
+    }
+    if days == DATE_NEG_INFINITY {
+        out.write("-infinity")
+        return
+    }
+    if write_date(out, days) : out.write(" BC")
 }
 
 // Days since 2000-01-01 as "YYYY-MM-DD" (ISO DateStyle)
@@ -127,17 +280,21 @@ fn format_date(days: int) String {
     return out.to_string()
 }
 
-// Microseconds since 2000-01-01 00:00:00 as "YYYY-MM-DD HH:MM:SS[.ffffff][+00]"
-fn format_timestamp(usec: int, with_tz: bool) String {
-    if usec == int.$max : return "infinity"
-    if usec == int.$min : return "-infinity"
+fn write_timestamp_text(out: ByteBuffer, usec: int, with_tz: bool) {
+    if usec == int.$max {
+        out.write("infinity")
+        return
+    }
+    if usec == int.$min {
+        out.write("-infinity")
+        return
+    }
     let days = usec / USEC_PER_DAY
     let rem = usec - days * USEC_PER_DAY
     if rem < 0 {
         rem += USEC_PER_DAY
         days--
     }
-    let out = ByteBuffer.new(32)
     let bc = write_date(out, days)
     out.write_byte(' ')
     let secs = rem / 1000000
@@ -159,6 +316,14 @@ fn format_timestamp(usec: int, with_tz: bool) String {
     }
     if with_tz : out.write("+00")
     if bc : out.write(" BC")
+}
+
+// Microseconds since 2000-01-01 00:00:00 as "YYYY-MM-DD HH:MM:SS[.ffffff][+00]"
+fn format_timestamp(usec: int, with_tz: bool) String {
+    if usec == int.$max : return "infinity"
+    if usec == int.$min : return "-infinity"
+    let out = ByteBuffer.new(32)
+    write_timestamp_text(out, usec, with_tz)
     return out.to_string()
 }
 

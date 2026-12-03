@@ -9,13 +9,15 @@ use valk.crypto
     string
     bool
     array
+    bytes
 }
 
 /// A value read from a result row or bound to a query.
 ///
-/// Integer columns become `int`, `float4`/`float8` columns `float`, `bool` columns `bool`
-/// and every other column type (text, numeric, timestamps, json, uuid, bytea, ...) keeps
-/// the text the server sent as `string`. The `to_*` methods convert between them.
+/// Integer columns become `int`, `float4`/`float8` columns `float`, `bool` columns `bool`,
+/// `bytea` columns `bytes`, and every other column type (text, numeric, timestamps, json,
+/// uuid, arrays, ...) keeps the text the server sent as `string`. The `to_*` methods convert
+/// between them.
 + class Value {
     /// Which of the value kinds this is.
     + type: TYPE
@@ -31,26 +33,36 @@ use valk.crypto
         return this.type == TYPE.null
     }
 
-    /// Returns the value as a bool: `t`, `true`, `1`, `yes` and `on` are true for text, any number other than 0 is true.
+    /// Returns whether the value holds raw `bytea` bytes.
+    + fn is_bytes() bool {
+        return this.type == TYPE.bytes
+    }
+
+    /// Returns the value as a bool: `t`, `true`, `1`, `yes` and `on` (case-insensitive) are true
+    /// for text, any non-zero finite number is true.
     + fn to_bool() bool $auto {
         let type = this.type
         if type == TYPE.bool : return this.bool_value
         if type == TYPE.int : return this.int_value != 0
-        if type == TYPE.float : return this.float_value != 0
-        if type == TYPE.string {
-            let s = this.string_value
-            return s == "t" || s == "true" || s == "1" || s == "yes" || s == "on"
-        }
+        if type == TYPE.float : return this.float_value != 0 && !this.float_value.is_nan()
+        if type == TYPE.string : return parse_bool_bytes(this.string_value)
         return false
     }
 
-    /// Returns the value as text: the text the server sent, a number, `true`/`false`, or an array literal like `{1,2}`. NULL becomes "".
+    /// Returns the value as text: the text the server sent, a number, `true`/`false`,
+    /// `\x...` hex for `bytes`, or an array literal like `{1,2}`. NULL becomes "".
     + fn to_string() String $auto {
         let type = this.type
         if type == TYPE.string : return this.string_value
         if type == TYPE.int : return this.int_value.to(String)
-        if type == TYPE.float : return this.float_value.to_shortest_string()
+        if type == TYPE.float : return format_float_pg(this.float_value)
         if type == TYPE.bool : return this.bool_value ? "true" : "false"
+        if type == TYPE.bytes {
+            let out = ByteBuffer.new(2 + this.string_value.bytes * 2)
+            out.write("\\x")
+            write_hex_lower(out, this.string_value)
+            return out.to_string()
+        }
         if type == TYPE.array {
             let items = this.array_items
             if !isset(items) : return "{}"
@@ -91,19 +103,39 @@ use valk.crypto
         return json.new_null()
     }
 
-    /// Returns the raw bytes of a `bytea` column (the server sends them hex encoded as `\x...`).
+    /// Returns the raw bytes of a `bytea` column (`TYPE.bytes`, or hex-encoded `\x...` text).
     ///
     /// Any other value is returned as its string form.
     + fn to_bytes() String {
+        if this.type == TYPE.bytes : return this.string_value
         let s = this.to_string()
         if s.starts_with("\\x") : return crypto.hex_decode(s.range(2, s.length - 2)) !? s
         return s
+    }
+
+    /// Parses a PostgreSQL array literal (such as `{1,2,3}` or `{"a,b",NULL}`) into an
+    /// `Array[Value]`. Returns the items directly for `TYPE.array`, or an empty array for NULL.
+    + fn to_array(max_depth: uint (64)) Array[Value] !Error {
+        let type = this.type
+        if type == TYPE.array : return this.array_items ?? Array[Value]{}
+        if type == TYPE.null : return Array[Value]{}
+        if type == TYPE.string : return parse_pg_array(this.string_value, max_depth) !>
+        throw .error("Cannot parse non-string value as a PostgreSQL array", "", "", "", "")
     }
 
     /// Returns a NULL value.
     + static fn null() Value {
         return Value {
             type: TYPE.null
+        }
+    }
+
+    /// Returns a binary `bytea` value copied from `data`. Bound directly in PostgreSQL
+    /// binary wire format without hex expansion.
+    + static fn bytes(data: local &[u8]) Value {
+        return Value {
+            type: TYPE.bytes
+            string_value: data.to_string()
         }
     }
 
@@ -132,6 +164,135 @@ use valk.crypto
         if this.type == TYPE.null : return null
         return this.to_json()
     }
+    /// Like `to_bytes`, but null for NULL.
+    + fn to_bytes_or_null() ?String {
+        if this.type == TYPE.null : return null
+        return this.to_bytes()
+    }
+}
+
+/// Parses a PostgreSQL text array literal (such as `{1,2,3}`, `{"a\"b",NULL}`,
+/// `{{1,2},{3,4}}`, or `[1:2]={a,b}`) into an `Array[Value]`.
+///
+/// Unquoted `NULL` (case-insensitive) becomes `Value.null()`; nested braces become
+/// nested `TYPE.array` values; other elements become `TYPE.string` values.
++ fn parse_pg_array(text: String, max_depth: uint (64)) Array[Value] !Error {
+    return parse_pg_array_bytes(text, max_depth) !>
+}
+
+/// Byte-slice form of `parse_pg_array`.
++ fn parse_pg_array_bytes(data: local &[u8], max_depth: uint (64)) Array[Value] !Error {
+    let len = data.length
+    let pos: uint = 0
+    while pos < len && data[pos].is_whitespace() : pos++
+    if pos >= len : throw .error("Empty PostgreSQL array literal", "", "", "", "")
+
+    // Optional dimension prefix such as `[1:3]={...}` or `[1:2][1:3]={...}`
+    if data[pos] == '[' {
+        while pos < len && data[pos] == '[' {
+            pos++
+            let close = pos
+            while close < len && data[close] != ']' : close++
+            if close >= len : throw .error("Unterminated dimension prefix in PostgreSQL array literal", "", "", "", "")
+            pos = close + 1
+        }
+        if pos >= len || data[pos] != '=' {
+            throw .error("Expected '=' after dimension prefix in PostgreSQL array literal", "", "", "", "")
+        }
+        pos++
+    }
+
+    if pos >= len || data[pos] != '{' {
+        throw .error("PostgreSQL array literal must start with '{'", "", "", "", "")
+    }
+    let limit = max_depth == 0 ? 1 : max_depth
+    let items, next_pos = parse_pg_array_inner(data, pos, 0, limit) !>
+    pos = next_pos
+    while pos < len && data[pos].is_whitespace() : pos++
+    if pos != len : throw .error("Trailing characters after PostgreSQL array literal", "", "", "", "")
+    return items
+}
+
+fn parse_pg_array_inner(data: local &[u8], start: uint, depth: uint, max_depth: uint) (Array[Value], uint) !Error {
+    if depth >= max_depth {
+        throw .error("PostgreSQL array exceeds maximum nesting depth (%{max_depth})", "", "", "", "")
+    }
+    let len = data.length
+    let pos = start + 1 // skip '{'
+    let items = Array[Value]{}
+    let scratch = ByteBuffer.new(32)
+
+    while pos < len && data[pos].is_whitespace() : pos++
+    if pos >= len : throw .error("Unterminated PostgreSQL array literal", "", "", "", "")
+    if data[pos] == '}' : return (items, pos + 1)
+
+    while true {
+        while pos < len && data[pos].is_whitespace() : pos++
+        if pos >= len : throw .error("Unterminated PostgreSQL array literal", "", "", "", "")
+        let ch = data[pos]
+        if ch == '{' {
+            let sub, after = parse_pg_array_inner(data, pos, depth + 1, max_depth) !>
+            items.append(Value { type: TYPE.array, array_items: sub })
+            pos = after
+        } else if ch == '"' {
+            pos++
+            scratch.clear()
+            let closed = false
+            while pos < len {
+                let c = data[pos++]
+                if c == '\\' {
+                    if pos >= len : throw .error("Unterminated escape in PostgreSQL array element", "", "", "", "")
+                    scratch.write_byte(data[pos++])
+                    continue
+                }
+                if c == '"' {
+                    closed = true
+                    break
+                }
+                scratch.write_byte(c)
+            }
+            if !closed : throw .error("Unterminated quoted element in PostgreSQL array literal", "", "", "", "")
+            items.append(Value { type: TYPE.string, string_value: scratch.to_string() })
+        } else if ch == '}' || ch == ',' {
+            throw .error("Empty unquoted element in PostgreSQL array literal", "", "", "", "")
+        } else {
+            let elem_start = pos
+            while pos < len {
+                let c = data[pos]
+                if c == ',' || c == '}' : break
+                if c == '{' || c == '"' || c == '\\' {
+                    throw .error("Unexpected character in unquoted PostgreSQL array element", "", "", "", "")
+                }
+                pos++
+            }
+            let elem_end = pos
+            while elem_end > elem_start && data[elem_end - 1].is_whitespace() : elem_end--
+            let slice = data.view(elem_start, elem_end - elem_start)
+            if is_ascii_null(slice) {
+                items.append(Value.null())
+            } else {
+                items.append(Value { type: TYPE.string, string_value: slice.to_string() })
+            }
+        }
+
+        while pos < len && data[pos].is_whitespace() : pos++
+        if pos >= len : throw .error("Unterminated PostgreSQL array literal", "", "", "", "")
+        let sep = data[pos]
+        if sep == ',' {
+            pos++
+            continue
+        }
+        if sep == '}' : return (items, pos + 1)
+        throw .error("Expected ',' or '}' in PostgreSQL array literal", "", "", "", "")
+    }
+}
+
+fn is_ascii_null(s: local &[u8]) bool {
+    if s.length != 4 : return false
+    return (s[0] | 0x20) == 'n'
+        && (s[1] | 0x20) == 'u'
+        && (s[2] | 0x20) == 'l'
+        && (s[3] | 0x20) == 'l'
 }
 
 // Writes `items` as a Postgres array literal: {1,"a b",NULL}
@@ -147,6 +308,12 @@ fn write_array_literal(out: ByteBuffer, items: Array[Value]) {
             let sub = item.array_items
             if isset(sub) : write_array_literal(out, sub)
             else : out.write("{}")
+            continue
+        }
+        if item.type == TYPE.bytes {
+            out.write("\"\\\\x")
+            write_hex_lower(out, item.string_value)
+            out.write_byte('"')
             continue
         }
         if item.type != TYPE.string {

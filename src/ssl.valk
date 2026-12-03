@@ -1,11 +1,15 @@
 use valk.net
 
-/// SSL settings for `connect_with`.
+extern fn SSL_get0_param(ssl: ptr) ptr;
+extern fn SSL_set1_host(ssl: ptr, host: ?cstring) i32;
+extern fn X509_VERIFY_PARAM_set1_ip(param: ptr, ip: ?ptr, iplen: uint) i32;
+
+/// SSL settings for `connect_with` and `ConnectOptions`.
 + class SslOptions {
     /// How SSL is used. The default verifies the server certificate and its host name.
     + mode: SslMode (SslMode.verify_full)
     /// A PEM file with CA certificates to trust besides the system store, for a server
-    /// certificate from a private CA. Only checked in `verify_full` mode.
+    /// certificate from a private CA. Checked in `verify_ca` and `verify_full` modes.
     + ca_file: ?String (null)
     /// A PEM file with the client certificate, optionally followed by the intermediate
     /// certificates, sent when the server asks for one (`clientcert` in `pg_hba.conf`).
@@ -14,6 +18,17 @@ use valk.net
     + private_key_file: ?String (null)
     /// The password of an encrypted private key.
     + key_password: String ("")
+    /// Optional server host name override for TLS SNI and `verify_full` certificate matching
+    /// (useful when connecting through a proxy or tunnel by IP).
+    + server_name: ?String (null)
+}
+
+fn clear_ssl_host_verification(ssl: net.Ssl) {
+    @unsafe
+    let raw = ssl.ssl.@cast(ptr)
+    SSL_set1_host(raw, null)
+    let param = SSL_get0_param(raw)
+    X509_VERIFY_PARAM_set1_ip(param, null, 0)
 }
 
 extend Connection {
@@ -21,21 +36,26 @@ extend Connection {
         // SSLRequest
         let s = this.sender
         s.write_u32_be(SSL_REQUEST_CODE)
-        this.write_message_untyped()
+        this.write_message_untyped() !>
         this.send() !>
         // The server answers with a single byte: 'S' (proceed) or 'N' (no SSL)
         let buf = this.recv_scratch.view(0, 1)
-        this.con.read(buf) ! throw .connect("Failed to read the SSL response from the server", "", "", "", "")
+        let n = this.con.read(buf) ! throw .connect("Failed to read the SSL response from the server", "", "", "", "")
+        if n == 0 : throw .connect("The server closed the connection during SSL negotiation", "", "", "", "")
         let answer = buf[0]
         if answer == 'N' {
-            if this.ssl.mode == SslMode.require || this.ssl.mode == SslMode.verify_full : throw .ssl("The server does not support SSL")
+            let mode = this.ssl.mode
+            if mode == SslMode.require || mode == SslMode.verify_ca || mode == SslMode.verify_full {
+                throw .ssl("The server does not support SSL")
+            }
             return
         }
         if answer != 'S' : throw .protocol("Invalid SSL response from the server")
 
         let options = this.ssl
         let ssl = net.Ssl.new()
-        ssl.set_verify(options.mode == SslMode.verify_full)
+        let verify = options.mode == SslMode.verify_full || options.mode == SslMode.verify_ca
+        ssl.set_verify(verify)
         let ca_file = options.ca_file
         if isset(ca_file) : ssl.set_ca_cert(ca_file) ! throw .ssl("Cannot read the CA file '" + ca_file + "'")
         let certificate = options.certificate_file
@@ -45,7 +65,22 @@ extend Connection {
                 throw .ssl("Cannot use the client certificate '" + certificate + "' with the key '" + key + "'")
             }
         }
-        this.con.ssl_connect(ssl) ! throw .ssl("Failed to establish SSL connection: " + ssl.get_error_message())
+        let sni_host = options.server_name
+        if options.mode == SslMode.verify_full {
+            if isset(sni_host) && sni_host.bytes > 0 {
+                ssl.set_host(sni_host) ! throw .ssl("Invalid SSL server_name '" + sni_host + "'")
+            }
+        } else if options.mode == SslMode.verify_ca {
+            // Set host first so SNI is sent for host names and `ssl_connect` won't re-enable host matching,
+            // then clear the hostname/IP verification check while keeping CA chain verification active.
+            let target = (isset(sni_host) && sni_host.bytes > 0) ? sni_host : this.host
+            if target.bytes > 0 {
+                ssl.set_host(target) _
+            }
+            clear_ssl_host_verification(ssl)
+        }
+        let timeout = this.connect_timeout_ms > 0 ? this.connect_timeout_ms : 5000
+        this.con.ssl_connect(ssl, timeout) ! throw .ssl("Failed to establish SSL connection: " + ssl.get_error_message())
         this.ssl_active = true
     }
 }

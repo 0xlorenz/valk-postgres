@@ -63,14 +63,20 @@ fn client_dn(con: postgres.Connection) String {
     return (row["client_dn"] ?? "").to_string()
 }
 
+fn mtls_auth_fails(options: postgres.SslOptions) bool {
+    let con = connect_mtls(options) ! return E is .auth
+    con.close()
+    return false
+}
+fn options_auth_fails(options: postgres.ConnectOptions) bool {
+    let con = postgres.connect_options(options) ! return E is .auth
+    con.close()
+    return false
+}
+
 test "SSL client certificate" {
     // Without a certificate the server refuses the login
-    let anonymous = connect_mtls(postgres.SslOptions { ca_file: test_cert("ca.crt") }) ! {
-        assert(E is .auth)
-        return
-    }
-    anonymous.close()
-    assert(false)
+    assert(mtls_auth_fails(postgres.SslOptions { ca_file: test_cert("ca.crt") }))
 
     // With one, and the server certificate checked against the test CA
     let con = connect_mtls(postgres.SslOptions {
@@ -100,6 +106,84 @@ test "SSL client certificate" {
     }) ! { println(E.message) assert(false) return }
     assert(client_dn(unverified) == "/CN=test")
     unverified.close()
+
+    // SslMode.verify_ca verifies the CA chain without checking the host name
+    let vca = connect_mtls(postgres.SslOptions {
+        mode: postgres.SslMode.verify_ca
+        ca_file: test_cert("ca.crt")
+        certificate_file: test_cert("client.crt")
+        private_key_file: test_cert("client.key")
+        server_name: "wrong.example.invalid"
+    }) ! { println(E.message) assert(false) return }
+    assert(vca.ssl_enabled())
+    assert(client_dn(vca) == "/CN=test")
+    vca.close()
+
+    // verify_full with a mismatched server_name fails
+    assert(mtls_fails(postgres.SslOptions {
+        mode: postgres.SslMode.verify_full
+        ca_file: test_cert("ca.crt")
+        certificate_file: test_cert("client.crt")
+        private_key_file: test_cert("client.key")
+        server_name: "wrong.example.invalid"
+    }))
+
+    // verify_ca still rejects an untrusted CA
+    assert(mtls_fails(postgres.SslOptions {
+        mode: postgres.SslMode.verify_ca
+        certificate_file: test_cert("client.crt")
+        private_key_file: test_cert("client.key")
+    }))
+}
+
+test "SCRAM-SHA-256-PLUS channel binding" {
+    // ChannelBinding.require succeeds over SSL with SCRAM-SHA-256 server (port 5434)
+    let plus = postgres.connect_options(postgres.ConnectOptions {
+        host: "127.0.0.1"
+        port: 5434
+        user: "test"
+        password: "root"
+        db: "valk_postgres_tests"
+        ssl: postgres.SslOptions { mode: postgres.SslMode.require }
+        channel_binding: postgres.ChannelBinding.require
+    }) ! { println("SCRAM-PLUS: " + E.message) assert(false) return }
+    assert(plus.ssl_enabled())
+    plus.ping() ! { println(E.message) assert(false) }
+    plus.close()
+
+    // ChannelBinding.disable succeeds over SSL
+    let no_cb = postgres.connect_options(postgres.ConnectOptions {
+        host: "127.0.0.1"
+        port: 5434
+        user: "test"
+        password: "root"
+        db: "valk_postgres_tests"
+        ssl: postgres.SslOptions { mode: postgres.SslMode.require }
+        channel_binding: postgres.ChannelBinding.disable
+    }) ! { println("SCRAM-disable: " + E.message) assert(false) return }
+    no_cb.close()
+
+    // ChannelBinding.require fails without SSL (port 5432)
+    assert(options_auth_fails(postgres.ConnectOptions {
+        host: "127.0.0.1"
+        port: 5432
+        user: "test"
+        password: "root"
+        db: "valk_postgres_tests"
+        ssl: postgres.SslOptions { mode: postgres.SslMode.disable }
+        channel_binding: postgres.ChannelBinding.require
+    }))
+
+    // ChannelBinding.require fails on MD5 server (port 5433)
+    assert(options_auth_fails(postgres.ConnectOptions {
+        host: "127.0.0.1"
+        port: 5433
+        user: "test"
+        password: "root"
+        db: "valk_postgres_tests"
+        ssl: postgres.SslOptions { mode: postgres.SslMode.disable }
+        channel_binding: postgres.ChannelBinding.require
+    }))
 }
 
 test "SSL client certificate errors" {

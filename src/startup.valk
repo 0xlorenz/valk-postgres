@@ -1,24 +1,34 @@
+fn write_startup_param(s: ByteBuffer, key: String, val: String) !Error {
+    if key.contains_byte(0) || val.contains_byte(0) {
+        throw .connect("Startup parameter contains a NUL byte", "", "", "", "")
+    }
+    s.write(key)
+    s.write_byte(0)
+    s.write(val)
+    s.write_byte(0)
+}
+
 extend Connection {
     fn send_startup() !Error {
         let s = this.sender
         s.write_u32_be(PROTOCOL_VERSION)
-        s.write("user")
-        s.write_byte(0)
-        s.write(this.username)
-        s.write_byte(0)
+        write_startup_param(s, "user", this.username) !>
         let db = this.db
-        if isset(db) {
-            s.write("database")
-            s.write_byte(0)
-            s.write(db)
-            s.write_byte(0)
+        if isset(db) : write_startup_param(s, "database", db) !>
+        write_startup_param(s, "client_encoding", "UTF8") !>
+        if this.application_name.bytes > 0 {
+            write_startup_param(s, "application_name", this.application_name) !>
         }
-        s.write("client_encoding")
-        s.write_byte(0)
-        s.write("UTF8")
-        s.write_byte(0)
+        let extra = this.startup_parameters
+        if isset(extra) {
+            each extra as val, key {
+                if key == "user" || key == "database" || key == "client_encoding" : continue
+                if key == "application_name" && this.application_name.bytes > 0 : continue
+                write_startup_param(s, key, val) !>
+            }
+        }
         s.write_byte(0) // End of parameters
-        this.write_message_untyped()
+        this.write_message_untyped() !>
         this.send() !>
     }
 
@@ -31,13 +41,26 @@ extend Connection {
             this.check_error(false) !>
             if this.msg_type != 'R' : this.unexpected() !>
             let r = this.reader
+            if r.remaining().length < 4 : throw .protocol("Truncated authentication message from the server")
             let code = r.read_u32_be()
-            if code == AUTH_OK : return
+            if code == AUTH_OK {
+                if this.channel_binding == ChannelBinding.require && !this.channel_binding_used {
+                    throw .auth("Channel binding was required, but the server completed authentication without SCRAM-SHA-256-PLUS", "", "", "", "")
+                }
+                return
+            }
             if code == AUTH_CLEARTEXT_PASSWORD {
+                if this.channel_binding == ChannelBinding.require {
+                    throw .auth("Channel binding was required, but the server requested cleartext password authentication", "", "", "", "")
+                }
                 this.send_cleartext_password() !>
                 continue
             }
             if code == AUTH_MD5_PASSWORD {
+                if this.channel_binding == ChannelBinding.require {
+                    throw .auth("Channel binding was required, but the server requested MD5 authentication", "", "", "", "")
+                }
+                if r.remaining().length < 4 : throw .protocol("Truncated MD5 salt from the server")
                 let salt = r.read_string(4)
                 this.send_md5_password(salt) !>
                 continue

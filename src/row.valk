@@ -1,3 +1,5 @@
+use valk.io
+
 // Row access without allocations: the column values stay in the receive buffer and are
 // read on demand with the col_* methods.
 
@@ -15,19 +17,23 @@ extend Connection {
         let offsets = this.col_offsets
         let lengths = this.col_lengths
         offsets.clear()
+        if r.remaining().length < 2 : throw .protocol("Truncated DataRow from the server")
         let count: uint = r.read_u16_be()
         if count != this.column_count : throw .protocol("The server sent a row with an unexpected number of columns")
         let i: uint = 0
         while i++ < count {
+            if r.remaining().length < 4 : throw .protocol("Truncated column header in DataRow")
             let len = r.read_u32_be()
             if len == u32.$max {
                 offsets.append(0)
                 lengths.append(uint.$max)
                 continue
             }
+            let ulen: uint = len
+            if ulen > r.remaining().length : throw .protocol("Truncated column payload in DataRow")
             offsets.append(r.pos)
-            lengths.append(len)
-            r.skip(len)
+            lengths.append(ulen)
+            r.skip(ulen)
         }
         return true
     }
@@ -53,12 +59,12 @@ extend Connection {
         return (this.col_lengths.get(index) !? uint.$max) == uint.$max
     }
     /// Returns whether column `index` arrived in binary format. A prepared query that runs
-    /// again receives integers, floats, bools, dates and timestamps in binary form, decoded
-    /// transparently by the `col_*` methods.
+    /// again receives integers, floats, bools, bytea, uuid, dates and timestamps in binary
+    /// form, decoded transparently by the `col_*` methods.
     + fn col_binary(index: uint) bool {
         return (this.column_formats.get(index) !? FORMAT_TEXT) == FORMAT_BINARY
     }
-    - fn col_raw(index: uint) &[u8] {
+    fn col_raw(index: uint) &[u8] {
         let len = this.col_lengths.get(index) !? uint.$max
         if len == uint.$max : return this.reader.source.view(0, 0)
         return this.reader.source.view(this.col_offsets.get(index) !? 0, len)
@@ -67,15 +73,76 @@ extend Connection {
     /// (0 for NULL). Copies out of the receive buffer, so `out` owns the bytes independently.
     + fn col_write(index: uint, out: ByteBuffer) uint {
         let len = this.col_lengths.get(index) !? uint.$max
-        if len == uint.$max || len == 0 : return 0
+        if len == uint.$max : return 0
         if this.col_binary(index) {
-            let s = binary_string(this.col_raw(index), this.col_type(index))
-            out.write(s)
-            return s.bytes
+            return write_binary_string(out, this.col_raw(index), this.col_type(index))
         }
+        if len == 0 : return 0
         let v = this.col_raw(index)
         out.write(v)
         return v.length
+    }
+    /// Writes the text value of column `index` into any `io.Writer` and returns the bytes
+    /// written (0 for NULL).
+    + fn col_write_into(index: uint, out: io.Writer) uint !Error {
+        match out {
+            ByteBuffer as buf => return this.col_write(index, buf)
+            default => {}
+        }
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max : return 0
+        if this.col_binary(index) {
+            let scratch = this.querybuf
+            scratch.clear()
+            defer { scratch.clear() }
+            let n = write_binary_string(scratch, this.col_raw(index), this.col_type(index))
+            io.write_all(out, scratch) ! throw .error("Failed to write column bytes to writer", "", "", "", "")
+            return n
+        }
+        if len == 0 : return 0
+        let v = this.col_raw(index)
+        io.write_all(out, v) ! throw .error("Failed to write column bytes to writer", "", "", "", "")
+        return v.length
+    }
+    /// Appends the raw bytes of column `index` to `out` and returns the bytes written
+    /// (0 for NULL). For `bytea` columns, binary values are copied directly without hex
+    /// decoding, and text `\x...` values are decoded in place.
+    + fn col_bytes_into(index: uint, out: ByteBuffer) uint {
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max || len == 0 : return 0
+        let raw = this.col_raw(index)
+        let type = this.col_type(index)
+        if type == OID_BYTEA {
+            if this.col_binary(index) {
+                out.write(raw)
+                return raw.length
+            }
+            if raw.length >= 2 && raw[0] == '\\' && raw[1] == 'x' {
+                let before = out.length
+                if decode_hex_into(raw.view(2, raw.length - 2), out) {
+                    return out.length - before
+                }
+            }
+            out.write(raw)
+            return raw.length
+        }
+        return this.col_write(index, out)
+    }
+    /// Returns the raw bytes of column `index` (`bytea` decoded to raw bytes, "" for NULL).
+    + fn col_bytes(index: uint) String {
+        let len = this.col_lengths.get(index) !? uint.$max
+        if len == uint.$max || len == 0 : return ""
+        let raw = this.col_raw(index)
+        let type = this.col_type(index)
+        if type == OID_BYTEA {
+            if this.col_binary(index) : return raw.to_string()
+            if raw.length >= 2 && raw[0] == '\\' && raw[1] == 'x' {
+                let out = ByteBuffer.new((raw.length - 2) >> 1)
+                if decode_hex_into(raw.view(2, raw.length - 2), out) : return out.to_string()
+            }
+            return raw.to_string()
+        }
+        return this.col_string(index)
     }
     /// Returns column `index` as a new string, "" for NULL.
     + fn col_string(index: uint) String {
@@ -93,14 +160,11 @@ extend Connection {
         if this.col_binary(index) : return binary_float(this.col_raw(index), this.col_type(index))
         return this.col_raw(index).to_float() !? 0
     }
-    /// Returns column `index` as a bool: true for `t`, `true`, `yes`, `on` and numbers other than 0.
+    /// Returns column `index` as a bool: true for `t`, `true`, `yes`, `on` (case-insensitive)
+    /// and non-zero finite numbers.
     + fn col_bool(index: uint) bool {
         if this.col_binary(index) : return binary_bool(this.col_raw(index), this.col_type(index))
-        let v = this.col_raw(index)
-        if v.length == 0 : return false
-        let c = v[0]
-        if c.is_number() || c == '-' : return (v.to_float() !? 0) != 0
-        return c == 't' || c == 'T' || c == 'y' || c == 'Y' || c == 'o' && v.length == 2
+        return parse_bool_bytes(this.col_raw(index))
     }
     /// Returns column `index` as a `Value`, typed by the column type like `fetch_row` does.
     + fn col_value(index: uint) Value {
@@ -122,6 +186,15 @@ fn convert_field(field: local &[u8], type: uint) Value {
     if type == OID_BOOL {
         let v: bool = field.length > 0 && field[0] == 't'
         return v
+    }
+    if type == OID_BYTEA {
+        if field.length >= 2 && field[0] == '\\' && field[1] == 'x' {
+            let out = ByteBuffer.new((field.length - 2) >> 1)
+            if decode_hex_into(field.view(2, field.length - 2), out) {
+                return Value { type: TYPE.bytes, string_value: out.to_string() }
+            }
+        }
+        return Value { type: TYPE.bytes, string_value: field.to_string() }
     }
     return field.to_string()
 }

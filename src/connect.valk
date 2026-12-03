@@ -6,6 +6,42 @@ use valk.url
 // Bytes asked from the socket per read
 value RECV_CHUNK (65536)
 
+/// Full connection settings for `connect_options` and `parse_url`.
++ class ConnectOptions {
+    /// Host name, IP address, Unix socket directory/path starting with `/`, or Linux abstract socket starting with `@`.
+    + host: String ("127.0.0.1")
+    /// TCP port (or `.s.PGSQL.<port>` suffix when `host` is a Unix socket directory).
+    + port: u32 (5432)
+    /// PostgreSQL user name.
+    + user: String ("postgres")
+    /// Password for cleartext, MD5, or SCRAM-SHA-256 authentication.
+    + password: String ("")
+    /// Database name, or null for the server's default (named after `user`).
+    + db: ?String (null)
+    /// SSL/TLS settings.
+    + ssl: SslOptions (SslOptions { mode: SslMode.prefer })
+    /// Timeout in milliseconds for dialing, TLS handshake, and startup authentication; 0 waits forever.
+    + connect_timeout_ms: uint (5000)
+    /// Socket read timeout in milliseconds after startup; 0 waits forever (the default).
+    + read_timeout_ms: uint (0)
+    /// Socket write timeout in milliseconds after startup; 0 waits forever (the default).
+    + write_timeout_ms: uint (0)
+    /// Value sent for the PostgreSQL `application_name` startup parameter, when non-empty.
+    + application_name: String ("")
+    /// Additional runtime startup parameters sent to the server (for example `search_path`,
+    /// `statement_timeout`, `TimeZone`, or `options`).
+    + parameters: ?Map[String] (null)
+    /// Per-connection prepared statement cache size; 0 disables statement caching (recommended
+    /// for PgBouncer transaction pooling).
+    + statement_cache_size: uint (64)
+    /// Maximum allowed server message frame size in bytes (default 64 MiB); 0 disables the limit.
+    + max_message_size: uint (DEFAULT_MAX_MESSAGE_SIZE)
+    /// SCRAM-SHA-256 TLS channel binding mode (`disable`, `prefer`, or `require`).
+    + channel_binding: ChannelBinding (ChannelBinding.prefer)
+    /// Optional callback invoked for every server notice (`NOTICE`, `WARNING`, ...).
+    + on_notice: ?fn(Notice)() (null)
+}
+
 /// Opens a connection and logs in.
 ///
 /// `host` may be a host name, an IP address, or a Unix domain socket path starting with `/`
@@ -14,36 +50,144 @@ value RECV_CHUNK (65536)
 /// `db` is the database to connect to, or null for the database named after the user.
 /// `ssl` decides whether the connection is upgraded to SSL before logging in (see `SslMode`);
 /// `prefer` skips SSL over Unix domain sockets.
-/// Supported authentication methods: trust, password (cleartext), md5 and SCRAM-SHA-256.
+/// Supported authentication methods: trust, password (cleartext), md5, SCRAM-SHA-256 and
+/// SCRAM-SHA-256-PLUS.
 + fn connect(host: String, user: String, password: String, db: ?String, port: u32 (5432), ssl: SslMode (SslMode.prefer)) Connection !Error {
-    return connect_with(host, user, password, db, port, SslOptions { mode: ssl }) !>
+    return connect_options(ConnectOptions {
+        host: host
+        port: port
+        user: user
+        password: password
+        db: db
+        ssl: SslOptions { mode: ssl }
+    }) !>
+}
+
+/// Parses a PostgreSQL connection URL (such as `postgres://user:pass@host:5432/dbname?sslmode=require`)
+/// into `ConnectOptions` without dialing.
+///
+/// Supports `postgres://` and `postgresql://` schemes, percent-encoded user/password/database,
+/// IPv6 literals (`[::1]`), Unix socket directories via `?host=/var/run/postgresql`, and query
+/// parameters: `host`, `port`, `user`, `password`, `dbname`, `sslmode` (`disable`, `prefer`,
+/// `require`, `verify-ca`, `verify-full`), `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`,
+/// `channel_binding` (`disable`, `prefer`, `require`), `connect_timeout` (seconds),
+/// `connect_timeout_ms`, `application_name`, `statement_cache_size`, `max_message_size`,
+/// and `options`.
++ fn parse_url(dsn: String, default_ssl: SslMode (SslMode.prefer)) ConnectOptions !Error {
+    if dsn.bytes == 0 : throw .connect("Empty PostgreSQL URL", "", "", "", "")
+    let parsed = url.parse(dsn)
+    let scheme = parsed.scheme.lower()
+    if scheme != "postgres" && scheme != "postgresql" {
+        throw .connect("Unsupported PostgreSQL URL scheme '%{parsed.scheme}' (expected 'postgres' or 'postgresql')", "", "", "", "")
+    }
+    let host = parsed.host
+    if host.starts_with("[") && host.ends_with("]") && host.bytes >= 2 {
+        host = host.range(1, host.bytes - 2)
+    }
+    if host.bytes == 0 : host = "127.0.0.1"
+
+    let port: u32 = 5432
+    let parsed_port = parsed.port
+    if isset(parsed_port) {
+        if parsed_port == 0 || parsed_port > 65535 {
+            throw .connect("Invalid port in PostgreSQL URL: %{parsed_port}", "", "", "", "")
+        }
+        port = parsed_port.to(u32)
+    }
+
+    let user = parsed.user.bytes > 0 ? url.decode_path(parsed.user) : "postgres"
+    let password = parsed.password.bytes > 0 ? url.decode_path(parsed.password) : ""
+    let db_raw = parsed.path.ltrim("/")
+    let db_name = db_raw.bytes > 0 ? url.decode_path(db_raw) : ""
+    let db: ?String = db_name.bytes > 0 ? db_name : null
+
+    let ssl = SslOptions { mode: default_ssl }
+    let connect_timeout_ms: uint = 5000
+    let app_name = ""
+    let cache_size: uint = 64
+    let max_msg_size: uint = DEFAULT_MAX_MESSAGE_SIZE
+    let cb = ChannelBinding.prefer
+    let extra: ?Map[String] = null
+
+    if parsed.query.bytes > 0 {
+        let params = url.parse_query(parsed.query)
+        each params as val, key {
+            if key == "host" {
+                if val.bytes > 0 : host = val
+            } else if key == "port" {
+                let p = val.to_uint() ! throw .connect("Invalid port parameter in PostgreSQL URL: '%{val}'", "", "", "", "")
+                if p == 0 || p > 65535 : throw .connect("Invalid port parameter in PostgreSQL URL: '%{val}'", "", "", "", "")
+                port = p.to(u32)
+            } else if key == "user" {
+                if val.bytes > 0 : user = val
+            } else if key == "password" {
+                password = val
+            } else if key == "dbname" {
+                db = val.bytes > 0 ? val : null
+            } else if key == "sslmode" {
+                let mode = val.lower()
+                if mode == "disable" : ssl.mode = SslMode.disable
+                else if mode == "prefer" : ssl.mode = SslMode.prefer
+                else if mode == "require" : ssl.mode = SslMode.require
+                else if mode == "verify-ca" || mode == "verify_ca" : ssl.mode = SslMode.verify_ca
+                else if mode == "verify-full" || mode == "verify_full" : ssl.mode = SslMode.verify_full
+                else : throw .connect("Unsupported sslmode in PostgreSQL URL: '%{val}'", "", "", "", "")
+            } else if key == "sslrootcert" {
+                if val.bytes > 0 : ssl.ca_file = val
+            } else if key == "sslcert" {
+                if val.bytes > 0 : ssl.certificate_file = val
+            } else if key == "sslkey" {
+                if val.bytes > 0 : ssl.private_key_file = val
+            } else if key == "sslpassword" {
+                ssl.key_password = val
+            } else if key == "channel_binding" {
+                let mode = val.lower()
+                if mode == "disable" : cb = ChannelBinding.disable
+                else if mode == "prefer" : cb = ChannelBinding.prefer
+                else if mode == "require" : cb = ChannelBinding.require
+                else : throw .connect("Unsupported channel_binding in PostgreSQL URL: '%{val}'", "", "", "", "")
+            } else if key == "connect_timeout" {
+                let secs = val.to_uint() ! throw .connect("Invalid connect_timeout in PostgreSQL URL: '%{val}'", "", "", "", "")
+                if secs > uint.$max / 1000 : throw .connect("connect_timeout overflow in PostgreSQL URL", "", "", "", "")
+                connect_timeout_ms = secs * 1000
+            } else if key == "connect_timeout_ms" {
+                connect_timeout_ms = val.to_uint() ! throw .connect("Invalid connect_timeout_ms in PostgreSQL URL: '%{val}'", "", "", "", "")
+            } else if key == "application_name" {
+                app_name = val
+            } else if key == "statement_cache_size" {
+                cache_size = val.to_uint() ! throw .connect("Invalid statement_cache_size in PostgreSQL URL: '%{val}'", "", "", "", "")
+            } else if key == "max_message_size" {
+                max_msg_size = val.to_uint() ! throw .connect("Invalid max_message_size in PostgreSQL URL: '%{val}'", "", "", "", "")
+            } else if key == "options" {
+                let m = extra ?? Map[String]{}
+                m.set("options", val)
+                extra = m
+            }
+        }
+    }
+
+    return ConnectOptions {
+        host: host
+        port: port
+        user: user
+        password: password
+        db: db
+        ssl: ssl
+        connect_timeout_ms: connect_timeout_ms
+        application_name: app_name
+        parameters: extra
+        statement_cache_size: cache_size
+        max_message_size: max_msg_size
+        channel_binding: cb
+    }
 }
 
 /// Opens a connection from a PostgreSQL URL such as `postgres://user:pass@host:5432/dbname?sslmode=disable`.
 ///
-/// Supports `postgres://` and `postgresql://` schemes, percent-encoded credentials,
-/// optional port (default 5432), optional database path, and `sslmode` (`disable`,
-/// `prefer`, `require`, `verify-full`).
+/// See `parse_url` for all supported URI components and query parameters.
 + fn connect_url(dsn: String, default_ssl: SslMode (SslMode.prefer)) Connection !Error {
-    if dsn.bytes == 0 : throw .connect("Empty PostgreSQL URL", "", "", "", "")
-    let parsed = url.parse(dsn)
-    let host = parsed.host.bytes > 0 ? parsed.host : "127.0.0.1"
-    if host == "localhost" : host = "127.0.0.1"
-    let port = (parsed.port ?? 5432).to(u32)
-    let user = parsed.user.bytes > 0 ? url.decode(parsed.user) : "postgres"
-    let password = parsed.password.bytes > 0 ? url.decode(parsed.password) : ""
-    let db_name = parsed.path.ltrim("/")
-    let db: ?String = db_name.bytes > 0 ? db_name : null
-    let ssl = default_ssl
-    if parsed.query.bytes > 0 {
-        let params = url.parse_query(parsed.query)
-        let mode = (params.get("sslmode") !? "").lower()
-        if mode == "disable" : ssl = SslMode.disable
-        else if mode == "prefer" : ssl = SslMode.prefer
-        else if mode == "require" : ssl = SslMode.require
-        else if mode == "verify-full" || mode == "verify_full" : ssl = SslMode.verify_full
-    }
-    return connect(host, user, password, db, port, ssl) !>
+    let options = parse_url(dsn, default_ssl) !>
+    return connect_options(options) !>
 }
 
 /// Opens a connection over a Unix domain socket and logs in.
@@ -52,8 +196,16 @@ value RECV_CHUNK (65536)
 /// a directory containing `.s.PGSQL.<port>` (for example `/var/run/postgresql`), or a Linux
 /// abstract socket starting with `@`.
 + fn connect_unix(socket_path: String, user: String, password: String, db: ?String (null), port: u32 (5432)) Connection !Error {
-    let sock = dial_socket(socket_path, port, true) !>
-    return open_connection(sock, socket_path, user, password, db, SslOptions { mode: SslMode.disable }, true) !>
+    let options = ConnectOptions {
+        host: socket_path
+        port: port
+        user: user
+        password: password
+        db: db
+        ssl: SslOptions { mode: SslMode.disable }
+    }
+    let sock = dial_socket(socket_path, port, true, options.connect_timeout_ms) !>
+    return open_connection(sock, options, true) !>
 }
 
 /// Same as `connect`, with SSL settings beyond the mode: the CA file that the server
@@ -67,12 +219,29 @@ value RECV_CHUNK (65536)
 /// }) ! panic("%{E.message}")
 /// ```
 + fn connect_with(host: String, user: String, password: String, db: ?String, port: u32, ssl: SslOptions) Connection !Error {
-    let unix = is_unix_host(host)
-    if unix && (ssl.mode == SslMode.require || ssl.mode == SslMode.verify_full) {
+    return connect_options(ConnectOptions {
+        host: host
+        port: port
+        user: user
+        password: password
+        db: db
+        ssl: ssl
+    }) !>
+}
+
+/// Opens a connection using full `ConnectOptions` (timeouts, SSL, custom runtime parameters,
+/// statement cache size, message size limit, channel binding, and notice handler).
++ fn connect_options(options: ConnectOptions) Connection !Error {
+    let unix = is_unix_host(options.host)
+    let mode = options.ssl.mode
+    if unix && (mode == SslMode.require || mode == SslMode.verify_ca || mode == SslMode.verify_full) {
         throw .ssl("SSL is not supported over a Unix domain socket")
     }
-    let sock = dial_socket(host, port, unix) !>
-    return open_connection(sock, host, user, password, db, ssl, unix) !>
+    if !unix && (options.port == 0 || options.port > 65535) {
+        throw .connect("Invalid PostgreSQL port: %{options.port}", "", "", "", "")
+    }
+    let sock = dial_socket(options.host, options.port, unix, options.connect_timeout_ms) !>
+    return open_connection(sock, options, unix) !>
 }
 
 fn is_unix_host(host: String) bool {
@@ -91,33 +260,44 @@ fn resolve_unix_path(host: String, port: u32) String {
     return host
 }
 
-fn dial_socket(host: String, port: u32, unix: bool) net.TcpConnection !Error {
+fn dial_socket(host: String, port: u32, unix: bool, timeout_ms: uint (5000)) net.TcpConnection !Error {
     if unix {
         let path = resolve_unix_path(host, port)
-        return net.unix_client(path) ! throw .connect("Failed to connect to Unix socket '%{host}'", "", "", "", "")
+        return net.unix_client(path, timeout_ms) ! throw .connect("Failed to connect to Unix socket '%{host}'", "", "", "", "")
     }
-    return net.tcp_client(host, port.to(u16)) ! throw .connect("Failed to connect to %{host}:%{port}", "", "", "", "")
+    return net.tcp_client(host, port.to(u16), timeout_ms) ! throw .connect("Failed to connect to %{host}:%{port}", "", "", "", "")
 }
 
-fn open_connection(sock: net.TcpConnection, host: String, user: String, password: String, db: ?String, ssl: SslOptions, is_unix: bool) Connection !Error {
+fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bool) Connection !Error {
     let con = Connection {
         con: sock
-        host: host
-        username: user
-        password: password
-        db: db
-        ssl: ssl
+        host: options.host
+        port: options.port
+        username: options.user
+        password: options.password
+        db: options.db
+        ssl: options.ssl
         is_unix: is_unix
+        connect_timeout_ms: options.connect_timeout_ms
+        application_name: options.application_name
+        startup_parameters: options.parameters
+        channel_binding: options.channel_binding
+        statement_cache_size: options.statement_cache_size
+        max_message_size: options.max_message_size
+        on_notice: options.on_notice
         reader: ByteReader.new("")
     }
-    // A query may legitimately run for a long time; connecting had its own timeout
-    sock.set_timeouts(0, 0)
+    // Always clear the password from memory whether startup succeeds or fails
+    defer { con.password = "" }
+    // Apply connect_timeout_ms during TLS + startup handshake
+    sock.set_timeouts(options.connect_timeout_ms, options.connect_timeout_ms)
 
     con.init() ! {
         con.close()
         throw E
     }
-    con.password = "" // clear from memory
+    // Apply query-time socket timeouts (0 = unlimited by default)
+    sock.set_timeouts(options.read_timeout_ms, options.write_timeout_ms)
 
     return con
 }
@@ -132,15 +312,69 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     + payload: String
 }
 
+/// A notice or warning sent asynchronously by the server (`NOTICE`, `WARNING`, ...).
++ class Notice {
+    /// Severity level, such as `NOTICE` or `WARNING`.
+    + severity: String
+    /// SQLSTATE code, or "".
+    + sqlstate: String
+    /// Human-readable notice message.
+    + message: String
+    /// Optional detail text, or "".
+    + detail: String
+    /// Optional hint text, or "".
+    + hint: String
+}
+
+/// Token that cancels an in-progress query on a connection via PostgreSQL's `CancelRequest` protocol.
+///
+/// Obtain one with `Connection.cancel_token()`; calling `cancel()` opens a short-lived socket
+/// to the server and requests cancellation of whatever query the backend is currently executing.
++ class CancelToken {
+    host: String
+    port: u32
+    is_unix: bool
+    /// Backend process id that will be cancelled.
+    ~ process_id: u32
+    secret_key: u32
+    timeout_ms: uint (5000)
+
+    /// Sends a PostgreSQL `CancelRequest` to abort the currently running query on the target backend.
+    ///
+    /// Note that per the PostgreSQL protocol, cancellation is best-effort: the server does not
+    /// send a reply, and the target query throws an error with SQLSTATE `57014` (`query_canceled`)
+    /// if it was still running when the request arrived.
+    + fn cancel() !Error {
+        if this.process_id == 0 {
+            throw .error("Cannot cancel query: server did not provide BackendKeyData", "", "", "", "")
+        }
+        let sock = dial_socket(this.host, this.port, this.is_unix, this.timeout_ms) !>
+        defer { sock.close() _ }
+        sock.set_timeouts(this.timeout_ms, this.timeout_ms)
+        let pkt = ByteBuffer.new(16)
+        pkt.write_u32_be(16)
+        pkt.write_u32_be(CANCEL_REQUEST_CODE)
+        pkt.write_u32_be(this.process_id)
+        pkt.write_u32_be(this.secret_key)
+        sock.write(pkt) ! throw .error("Failed to send cancel request to the server", "", "", "", "")
+    }
+}
+
 + class Connection {
     con: net.TcpConnection
     //
     host: String
+    port: u32 (5432)
     username: String
     password: String
     db: ?String
     ssl: SslOptions
     is_unix: bool (false)
+    connect_timeout_ms: uint (5000)
+    application_name: String ("")
+    startup_parameters: ?Map[String] (null)
+    channel_binding: ChannelBinding (ChannelBinding.prefer)
+    channel_binding_used: bool (false)
     // Data in
     data_in: ByteBuffer (.new())
     read_offset: uint (0) // Start of the unread bytes in data_in; everything before was consumed
@@ -150,7 +384,7 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     packetbuf: ByteBuffer (.new())             // Framed messages waiting for send()
     sender: ByteBuffer (.new())                // Payload of the message being built
     querybuf: ByteBuffer (.new())              // Scratch for rewriting queries / encoding parameters
-    recv_scratch: mut &[u8] ([u8]{ 0 x 1 }) // For the single byte SSL answer
+    recv_scratch: mut &[u8] ([u8]{ 0 x 1 })    // For the single byte SSL answer
     // Server info
     /// Runtime parameters reported by the server, such as `server_version` and `TimeZone`.
     ~ parameters: Map[String] (.{})
@@ -163,6 +397,12 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     ~ notifications: Array[Notification] (.{})
     /// Message of the last notice (`NOTICE`, `WARNING`, ...) the server sent.
     ~ last_notice: String ("")
+    /// Optional callback invoked for every server notice (`NOTICE`, `WARNING`, ...).
+    + on_notice: ?fn(Notice)() (null)
+    /// Maximum allowed server message frame size in bytes (default 64 MiB); 0 disables the limit.
+    + max_message_size: uint (DEFAULT_MAX_MESSAGE_SIZE)
+    // Incremented whenever TimeZone or DateStyle changes, so cached Pipeline result formats invalidate
+    format_generation: uint (0)
     //
     ssl_active: bool (false)
     + debug: bool (false)
@@ -186,6 +426,7 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
             }
             if t == 'K' {
                 let r = this.reader
+                if r.remaining().length < 8 : throw .protocol("Truncated BackendKeyData from the server")
                 this.process_id = r.read_u32_be()
                 this.secret_key = r.read_u32_be()
                 continue
@@ -218,6 +459,27 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         this.con.set_timeouts(read_timeout_ms, write_timeout_ms)
     }
 
+    /// Returns a `CancelToken` that can cancel a running query on this connection from another coroutine.
+    + fn cancel_token() CancelToken !Error {
+        if this.process_id == 0 {
+            throw .error("Cannot create cancel token: server did not provide BackendKeyData", "", "", "", "")
+        }
+        return CancelToken {
+            host: this.host
+            port: this.port
+            is_unix: this.is_unix
+            process_id: this.process_id
+            secret_key: this.secret_key
+            timeout_ms: this.connect_timeout_ms > 0 ? this.connect_timeout_ms : 5000
+        }
+    }
+
+    /// Sends a `CancelRequest` to abort the currently running query on this connection.
+    + fn cancel() !Error {
+        let token = this.cancel_token() !>
+        token.cancel() !>
+    }
+
     // Parses an ErrorResponse ('E') and throws it. Does nothing for other messages.
     //
     // After a query error the server discards everything up to the next Sync and then
@@ -231,7 +493,7 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         let message = ""
         let detail = ""
         let hint = ""
-        while true {
+        while r.remaining().length > 0 {
             let field = r.read_byte()
             if field == 0 : break
             let value = r.read_cstring()
@@ -267,7 +529,7 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     }
 
     fn read_ready() {
-        this.transaction_status = this.reader.read_byte()
+        this.transaction_status = this.reader.remaining().length > 0 ? this.reader.read_byte() : TRANS_IDLE
         this.in_progress = false
         this.fetching = false
     }
@@ -296,7 +558,14 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
             r.source = buf.view(offset, 5)
             let type = r.read_byte()
             let len: uint = r.read_u32_be()
-            if len < 4 : throw .protocol("Invalid message length received from the server")
+            if len < 4 {
+                this.mark_closed()
+                throw .protocol("Invalid message length received from the server")
+            }
+            if this.max_message_size > 0 && len > this.max_message_size {
+                this.mark_closed()
+                throw .protocol("Server message length (%{len} bytes) exceeds max_message_size (%{this.max_message_size})")
+            }
             let payload_len = len - 4
             while buf.length - offset < payload_len + 5 {
                 offset = this.recv_into_buffer() !>
@@ -331,9 +600,11 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
             let name = r.read_cstring()
             let value = r.read_cstring()
             this.parameters.set(name, value)
+            if name == "TimeZone" || name == "DateStyle" : this.format_generation++
             return true
         }
         if type == 'A' {
+            if r.remaining().length < 4 : return true
             let pid = r.read_u32_be()
             let channel = r.read_cstring()
             let payload = r.read_cstring()
@@ -391,12 +662,12 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
             buf.reserve(RECV_CHUNK)
             let count = this.con.read(buf.view_spare(RECV_CHUNK)) ! {
                 if E is .timeout : return null
-                this.closed = true
+                this.mark_closed()
                 if E is .closed : throw .closed("The server closed the connection")
                 throw .error("Failed to read bytes from the socket", "", "", "", "")
             }
             if count == 0 {
-                this.closed = true
+                this.mark_closed()
                 throw .closed("The server closed the connection")
             }
             buf.skip(count)
@@ -415,7 +686,14 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
             r.source = buf.view(offset, 5)
             let type = r.read_byte()
             let len: uint = r.read_u32_be()
-            if len < 4 : throw .protocol("Invalid message length received from the server")
+            if len < 4 {
+                this.mark_closed()
+                throw .protocol("Invalid message length received from the server")
+            }
+            if this.max_message_size > 0 && len > this.max_message_size {
+                this.mark_closed()
+                throw .protocol("Server message length (%{len} bytes) exceeds max_message_size (%{this.max_message_size})")
+            }
             if buf.length - offset < len + 1 : return
             r.reset()
             r.source = buf.view(offset + 5, len - 4)
@@ -429,11 +707,31 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
 
     fn read_notice() {
         let r = this.reader
-        while true {
+        let severity = ""
+        let code = ""
+        let message = ""
+        let detail = ""
+        let hint = ""
+        while r.remaining().length > 0 {
             let field = r.read_byte()
             if field == 0 : break
             let value = r.read_cstring()
-            if field == 'M' : this.last_notice = value
+            if field == 'S' : severity = value
+            else if field == 'C' : code = value
+            else if field == 'M' : message = value
+            else if field == 'D' : detail = value
+            else if field == 'H' : hint = value
+        }
+        this.last_notice = message
+        let cb = this.on_notice
+        if isset(cb) {
+            cb(Notice {
+                severity: severity
+                sqlstate: code
+                message: message
+                detail: detail
+                hint: hint
+            })
         }
     }
 
@@ -451,16 +749,26 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         buf.reserve(RECV_CHUNK)
         let spare = buf.view_spare(RECV_CHUNK)
         let count = this.con.read(spare) ! {
+            if E is .timeout : throw .error("Reading from the server timed out", "", "", "", "")
+            this.mark_closed()
             if E is .closed : throw .closed("The server closed the connection")
             throw .error("Failed to read bytes from the socket", "", "", "", "")
+        }
+        if count == 0 {
+            this.mark_closed()
+            throw .closed("The server closed the connection")
         }
         buf.skip(count)
         return 0
     }
 
     // Frames the payload built in `sender` as a message of `type` and queues it in `packetbuf`
-    fn write_message(type: u8) {
+    fn write_message(type: u8) !Error {
         let s = this.sender
+        if s.length > MAX_WIRE_MESSAGE_LEN - 4 {
+            s.clear()
+            throw .error("Message length exceeds PostgreSQL wire limit", "", "", "", "")
+        }
         let pb = this.packetbuf
         pb.write_byte(type)
         pb.write_u32_be((s.length + 4).to(u32))
@@ -470,8 +778,12 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     }
 
     // Same as write_message, for the startup messages that carry no type byte
-    fn write_message_untyped() {
+    fn write_message_untyped() !Error {
         let s = this.sender
+        if s.length > MAX_WIRE_MESSAGE_LEN - 4 {
+            s.clear()
+            throw .error("Startup message length exceeds PostgreSQL wire limit", "", "", "", "")
+        }
         let pb = this.packetbuf
         pb.write_u32_be((s.length + 4).to(u32))
         pb.write(s)
@@ -489,7 +801,11 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         }
         this.con.write(pb) ! {
             pb.clear()
-            if E is .closed : throw .closed("The connection is closed")
+            if E is .closed {
+                this.mark_closed()
+                throw .closed("The connection is closed")
+            }
+            if E is .timeout : throw .error("Sending to the server timed out", "", "", "", "")
             throw .error("Failed to send bytes to the server", "", "", "", "")
         }
         pb.clear()
@@ -499,12 +815,23 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         }
     }
 
+    // Marks the connection closed and releases the underlying socket FD immediately without
+    // attempting to write a Terminate frame on a broken/corrupt stream.
+    fn mark_closed() {
+        if this.closed : return
+        this.closed = true
+        this.con.close() _
+    }
+
     /// Closes the connection. Further calls throw `closed`.
     + fn close() {
         if this.closed : return
         this.closed = true
-        // Terminate
-        this.write_message('X')
+        // Clear any partial buffered payload before framing Terminate ('X')
+        this.sender.clear()
+        this.packetbuf.clear()
+        this.packetbuf.write_byte('X')
+        this.packetbuf.write_u32_be(4)
         this.send() _
         this.con.close() _
     }

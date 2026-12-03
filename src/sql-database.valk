@@ -1,5 +1,4 @@
 use sql
-use valk.crypto
 
 /// Returns the connection as a `sql.Db`, the database type of the `valk-sql` package.
 ///
@@ -70,12 +69,8 @@ class SqlDriver is sql.Driver {
 
     + fn ping() bool {
         if this.con.closed : return false
-        let con = this.con
-        con.query("SELECT 1") ! return false
-        let row: Map[Value] = .{}
-        let found = con.fetch_row(row) ! return false
-        con.stop_query()
-        return found
+        this.con.ping() ! return false
+        return true
     }
 
     + fn close() {
@@ -86,7 +81,6 @@ class SqlDriver is sql.Driver {
 // The rows of one query
 class SqlRows is sql.Rows {
     con: Connection
-    driver_row: Map[Value] (.{})
     // The statement these rows belong to. A connection runs one statement at a time, so a
     // second one leaves these rows with nothing to read, which is worth saying out loud.
     serial: uint (0)
@@ -100,12 +94,40 @@ class SqlRows is sql.Rows {
                 ""
             )
         }
-        let driver_row = this.driver_row
-        let found = con.fetch_row(driver_row) ! throw to_sql_error(E, "")
+        let found = con.next_row() ! throw to_sql_error(E, "")
         if !found : return false
         row.clear()
-        each driver_row as value, column {
-            row.set(column, to_sql_value(value))
+        let count = con.col_count()
+        let i: uint = 0
+        while i < count {
+            let name = con.col_name(i)
+            if con.col_is_null(i) {
+                row.set(name, sql.Value.null())
+                i++
+                continue
+            }
+            let oid = con.col_type(i)
+            if oid == OID_BOOL {
+                row.set(name, sql.Value.of_bool(con.col_bool(i)))
+            } else if oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID {
+                row.set(name, sql.Value.of_int(con.col_int(i)))
+            } else if oid == OID_FLOAT4 || oid == OID_FLOAT8 {
+                if con.col_binary(i) {
+                    row.set(name, sql.Value.of_float(con.col_float(i)))
+                } else {
+                    let f = con.col_raw(i).to_float() ! {
+                        row.set(name, sql.Value.of(con.col_string(i)))
+                        i++
+                        continue
+                    }
+                    row.set(name, sql.Value.of_float(f))
+                }
+            } else if oid == OID_BYTEA {
+                row.set(name, sql.Value.of_blob(con.col_bytes(i)))
+            } else {
+                row.set(name, sql.Value.of(con.col_string(i)))
+            }
+            i++
         }
         return true
     }
@@ -122,19 +144,9 @@ fn to_driver_value(value: sql.Value) Value {
     if type == sql.TYPE.bool : return Value { type: TYPE.bool, bool_value: value.to_bool() }
     if type == sql.TYPE.int : return Value { type: TYPE.int, int_value: value.int_value }
     if type == sql.TYPE.float : return Value { type: TYPE.float, float_value: value.float_value }
-    // Postgres reads a `bytea` written as text in its hex form
-    if type == sql.TYPE.blob : return Value { type: TYPE.string, string_value: "\\x" + crypto.hex_encode(value.text) }
+    // Sent over the wire directly in binary format without hex expansion
+    if type == sql.TYPE.blob : return Value { type: TYPE.bytes, string_value: value.text }
     return Value { type: TYPE.string, string_value: value.text }
-}
-
-fn to_sql_value(value: Value) sql.Value {
-    let type = value.type
-    if type == TYPE.null : return sql.Value.null()
-    if type == TYPE.bool : return sql.Value.of_bool(value.to_bool())
-    if type == TYPE.int : return sql.Value.of_int(value.to_int())
-    if type == TYPE.float : return sql.Value.of_float(value.to_float())
-    // Text, and every column type the server sends as text: numerics, timestamps, json, arrays
-    return sql.Value.of(value.to_string())
 }
 
 // Maps an error of this package onto a `sql.Error`.

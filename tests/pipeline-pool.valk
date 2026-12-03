@@ -1,4 +1,5 @@
 use postgres
+use valk.sync
 
 test "PipelinePool: offline behavior, prepare handles, backoff, and connect_url errors" {
     // Empty URL fails cleanly
@@ -38,4 +39,68 @@ test "PipelinePool: offline behavior, prepare handles, backoff, and connect_url 
     let failed3 = false
     pool.pick() ! { failed3 = E is .closed }
     assert(failed3)
+}
+
+test "PipelinePool: live queries, late prepare, concurrency, and dead-slot recovery" {
+    let pool = postgres.PipelinePool.new(fn() postgres.Connection !postgres.Error {
+        return connect() !>
+    }, 2, 50)
+    defer pool.close()
+
+    let q_add = pool.prepare("SELECT (:a::int + :b::int) AS sum")
+    assert(pool.length == 0)
+
+    // Positional start() opens the pool lazily
+    let r1 = (pool.start(q_add) ! { println(E.message) assert(false) return }).arg(10).arg(32).run() ! { println(E.message) assert(false) return }
+    assert(pool.length == 2)
+    assert(r1.next_row())
+    assert(r1.col_int(0) == 42)
+    assert(r1.col_name(0) == "sum")
+    r1.release()
+
+    // Named query() on pool
+    let r2 = pool.query(q_add, .{ "a" => 7, "b" => 8 }) ! { println(E.message) assert(false) return }
+    let row = r2.fetch_one()
+    assert(isset(row))
+    if isset(row) : assert((row["sum"] ?? 0).to_int() == 15)
+    r2.release()
+
+    // Register a new statement AFTER connections are already open
+    let q_mul = pool.prepare("SELECT (:x::int * 3) AS tripled")
+    let r3 = pool.query(q_mul, .{ "x" => 9 }) ! { println(E.message) assert(false) return }
+    assert(r3.next_row())
+    assert(r3.col_int(0) == 27)
+    r3.release()
+
+    // Concurrent coroutines across the pool using both early and late prepared statements
+    let wg = sync.WaitGroup.new() ! { assert(false) return }
+    let ok = Array[bool]{ true }
+    each 0 .. 20 as i {
+        wg.add(1)
+        co fn(n: int, p: postgres.PipelinePool, s_add: uint, s_mul: uint, ok_ref: Array[bool], group: sync.WaitGroup) {
+            defer group.done()
+            let res = (p.start(s_add) ! { ok_ref[0] = false return }).arg(n).arg(100).run() ! { ok_ref[0] = false return }
+            if !res.next_row() || res.col_int(0) != n + 100 : ok_ref[0] = false
+            res.release()
+
+            let res2 = p.query(s_mul, .{ "x" => n }) ! { ok_ref[0] = false return }
+            if !res2.next_row() || res2.col_int(0) != n * 3 : ok_ref[0] = false
+            res2.release()
+        }(i.to(int), pool, q_add, q_mul, ok, wg)
+    }
+    wg.wait() ! { assert(false) return }
+    assert(ok[0])
+
+    // Dead-slot recovery: close BOTH slots and verify pool prunes and reopens cleanly
+    let slot_a = pool.pick() ! { assert(false) return }
+    let slot_b = pool.pick() ! { assert(false) return }
+    slot_a.close()
+    slot_b.close()
+    assert(pool.length == 0)
+
+    let recovered = pool.query(q_mul, .{ "x" => 11 }) ! { println("recovery failed: " + E.message) assert(false) return }
+    assert(recovered.next_row())
+    assert(recovered.col_int(0) == 33)
+    recovered.release()
+    assert(pool.length >= 1)
 }

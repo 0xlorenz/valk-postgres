@@ -25,17 +25,17 @@ extend Connection {
     in_progress: bool (false)
     statements: Map[CachedStatement] (.{})
     statement_counter: uint (0)
-    scratch_row: Map[Value] (.{})
     /// Number of prepared statements kept per connection. Single statement queries are
-    /// prepared once and reused while they stay in the cache.
+    /// prepared once and reused while they stay in the cache. Set to `0` to disable caching
+    /// and use the unnamed statement (required for PgBouncer transaction pooling).
     + statement_cache_size: uint (64)
 
-    /// Runs a query. Rows, if any, are read with `fetch_row`, `fetch_one` or `fetch_all`.
+    /// Runs a query. Rows, if any, are read with `fetch_row`, `fetch_one`, `fetch_all` or `next_row`.
     ///
     /// Values in `binds` are bound to `:name` placeholders. Values bound earlier with `bind`
-    /// and `bindv` are used as well. A single statement is prepared and cached, so that
-    /// running it again is cheaper. A query may also contain several statements separated
-    /// by `;`; it is then sent as is and cannot have bound values.
+    /// and `bindv` are used as well. A single statement is prepared and cached (when
+    /// `statement_cache_size > 0`), so that running it again is cheaper. A query may also
+    /// contain several statements separated by `;`; it is then sent as is and cannot have bound values.
     + fn query(q: String, binds: ?Map[?Value] (null)) !Error {
         this.begin_query() !>
 
@@ -55,6 +55,52 @@ extend Connection {
             this.clear_binds()
         }
         this.send_query(q) !>
+    }
+
+    /// Runs a query, discards any returned rows, and returns the number of affected rows.
+    ///
+    /// Convenient for `INSERT`, `UPDATE`, `DELETE`, and DDL statements without needing
+    /// `fetch_*` or reading `affected_rows` separately.
+    + fn exec(q: String, binds: ?Map[?Value] (null)) uint !Error {
+        this.query(q, binds) !>
+        if this.fetching : this.flush_result() !>
+        return this.affected_rows
+    }
+
+    /// Checks that the connection is alive by sending a lightweight empty protocol query.
+    ///
+    /// Allocates nothing and performs no SQL parsing or planning on the server.
+    + fn ping() !Error {
+        this.begin_query() !>
+        this.send_simple("") !>
+        this.fetching = true
+        this.next_result() !>
+    }
+
+    /// Closes and removes every statement in the connection's automatic statement cache.
+    + fn clear_statement_cache() !Error {
+        if this.closed : throw .closed("The connection is closed")
+        if this.in_progress : this.stop_query()
+        if this.statements.length == 0 : return
+        let s = this.sender
+        let closing: uint = 0
+        each this.statements as stmt {
+            s.write_byte('S')
+            s.write(stmt.name)
+            s.write_byte(0)
+            this.write_message('C') !>
+            closing++
+        }
+        this.statements.clear()
+        this.write_message('S') !>
+        this.send() !>
+        while closing > 0 {
+            this.recv() !>
+            this.check_error() !>
+            if this.msg_type != '3' : this.unexpected() !>
+            closing--
+        }
+        this.wait_ready() !>
     }
 
     // The state a new query starts from; the values of its `$1`, `$2`, ... go in `final_binds`
@@ -88,13 +134,69 @@ extend Connection {
     + fn begin() !Error {
         this.query("BEGIN") !>
     }
+
+    /// Opens a transaction with optional isolation level, read-only, and deferrable modes.
+    + fn begin_with(isolation: ?IsolationLevel (null), read_only: bool (false), deferrable: bool (false)) !Error {
+        let buf = ByteBuffer.new(64)
+        buf.write("BEGIN")
+        if isset(isolation) {
+            buf.write(" ISOLATION LEVEL ")
+            if isolation == IsolationLevel.read_uncommitted : buf.write("READ UNCOMMITTED")
+            else if isolation == IsolationLevel.read_committed : buf.write("READ COMMITTED")
+            else if isolation == IsolationLevel.repeatable_read : buf.write("REPEATABLE READ")
+            else : buf.write("SERIALIZABLE")
+        }
+        if read_only : buf.write(" READ ONLY")
+        if deferrable : buf.write(" DEFERRABLE")
+        this.query(buf.to_string()) !>
+    }
+
     /// Runs `COMMIT`.
     + fn commit() !Error {
         this.query("COMMIT") !>
     }
+
     /// Runs `ROLLBACK`.
     + fn rollback() !Error {
         this.query("ROLLBACK") !>
+    }
+
+    /// Runs `body` inside a transaction: commits when `body` returns normally, or rolls back
+    /// and rethrows when `body` throws an error.
+    + fn transaction(body: fn(Connection)(!Error)) !Error {
+        this.begin() !>
+        body(this) ! {
+            this.rollback() _
+            throw E
+        }
+        this.commit() !>
+    }
+
+    /// Creates a named savepoint inside an open transaction (`SAVEPOINT "name"`).
+    + fn savepoint(name: String) !Error {
+        if name.bytes == 0 : throw .error("Savepoint name must not be empty", "", "", "", "")
+        let buf = ByteBuffer.new(name.bytes + 16)
+        buf.write("SAVEPOINT ")
+        write_identifier(buf, name)
+        this.query(buf.to_string()) !>
+    }
+
+    /// Releases a named savepoint (`RELEASE SAVEPOINT "name"`).
+    + fn release_savepoint(name: String) !Error {
+        if name.bytes == 0 : throw .error("Savepoint name must not be empty", "", "", "", "")
+        let buf = ByteBuffer.new(name.bytes + 24)
+        buf.write("RELEASE SAVEPOINT ")
+        write_identifier(buf, name)
+        this.query(buf.to_string()) !>
+    }
+
+    /// Rolls back to a named savepoint without closing the transaction (`ROLLBACK TO SAVEPOINT "name"`).
+    + fn rollback_to(name: String) !Error {
+        if name.bytes == 0 : throw .error("Savepoint name must not be empty", "", "", "", "")
+        let buf = ByteBuffer.new(name.bytes + 28)
+        buf.write("ROLLBACK TO SAVEPOINT ")
+        write_identifier(buf, name)
+        this.query(buf.to_string()) !>
     }
 
     // The state a statement starts from
@@ -121,19 +223,18 @@ extend Connection {
         this.reset_query_state()
     }
 
+    // Skips all remaining DataRow messages without decoding or allocating
     fn flush_result() !Error {
-        let row = this.scratch_row
         while this.fetching {
-            this.fetch_row(row) !>
+            if !(this.next_row_message() !>) : break
         }
-        row.clear()
     }
 
     fn send_simple(q: String) !Error {
         let s = this.sender
         s.write(q)
         s.write_byte(0)
-        this.write_message('Q')
+        this.write_message('Q') !>
         this.send() !>
     }
 
@@ -144,8 +245,9 @@ extend Connection {
         let name = ""
         let cached = false
         let closing: uint = 0
+        let cache_enabled = this.statement_cache_size > 0
 
-        let existing: ?CachedStatement = this.statements.get(q) !? null
+        let existing: ?CachedStatement = cache_enabled ? (this.statements.get(q) !? null) : null
         if isset(existing) {
             name = existing.name
             existing.last_used = now
@@ -156,24 +258,36 @@ extend Connection {
             this.column_count = existing.column_names.length
             cached = true
         } else {
-            closing = this.evict_statements(now)
-            this.statement_counter++
-            name = "s" + this.statement_counter
+            closing = this.evict_statements(now) !>
+            if cache_enabled {
+                this.statement_counter++
+                name = "s" + this.statement_counter
+            }
+            // When statement_cache_size == 0, `name` stays "" (the unnamed statement),
+            // which is compatible with PgBouncer transaction pooling.
             // Parse: the parameter types are left to the server to infer
             s.write(name)
             s.write_byte(0)
             s.write(q)
             s.write_byte(0)
             s.write_u16_be(0)
-            this.write_message('P')
+            this.write_message('P') !>
             // Describe statement
             s.write_byte('S')
             s.write(name)
             s.write_byte(0)
-            this.write_message('D')
+            this.write_message('D') !>
         }
-        this.write_bind_execute(name, cached)
-        this.send() !>
+        this.write_bind_execute(name, cached) ! {
+            this.sender.clear()
+            this.packetbuf.clear()
+            this.reset_query_state()
+            throw E
+        }
+        this.send() ! {
+            this.reset_query_state()
+            throw E
+        }
 
         // Responses
         while closing > 0 {
@@ -188,30 +302,45 @@ extend Connection {
             this.check_error() !>
             if this.msg_type != '1' : this.unexpected() !>
             let param_count = this.read_statement_description() !>
-            this.statements.set(q, CachedStatement {
-                name: name
-                last_used: now
-                param_count: param_count
-                column_names: this.column_names.clone()
-                column_types: this.column_types.clone()
-            })
+            if cache_enabled {
+                this.statements.set(q, CachedStatement {
+                    name: name
+                    last_used: now
+                    param_count: param_count
+                    column_names: this.column_names.clone()
+                    column_types: this.column_types.clone()
+                })
+            }
         }
         this.read_bind_complete() !>
     }
 
     // Queues Bind / Execute / Sync for statement `name`, with the values in `final_binds`.
     // `described`: the column types are known, so the decodable ones are asked in binary.
-    fn write_bind_execute(name: String, described: bool) {
+    fn write_bind_execute(name: String, described: bool) !Error {
         let s = this.sender
         // Bind to the unnamed portal
         let binds = this.final_binds
+        if binds.length > MAX_WIRE_PARAMS {
+            throw .error("Too many query parameters (%{binds.length}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        }
+        if described && this.column_count > MAX_WIRE_PARAMS {
+            throw .error("Too many result columns (%{this.column_count}, maximum is %{MAX_WIRE_PARAMS})", "", "", "", "")
+        }
         s.write_byte(0)
         s.write(name)
         s.write_byte(0)
-        s.write_u16_be(0) // Parameter format codes: all text
+        if has_binary_params(binds) {
+            s.write_u16_be(binds.length.to(u16))
+            each binds as bind {
+                s.write_u16_be(bind.type == TYPE.bytes ? FORMAT_BINARY.to(u16) : FORMAT_TEXT.to(u16))
+            }
+        } else {
+            s.write_u16_be(0) // Parameter format codes: all text
+        }
         s.write_u16_be(binds.length.to(u16))
         each binds as bind {
-            this.write_param(s, bind)
+            this.write_param(s, bind) !>
         }
         // Result format codes: binary where the column type is known and decodable
         let formats = this.column_formats
@@ -226,13 +355,13 @@ extend Connection {
         } else {
             s.write_u16_be(0) // All text
         }
-        this.write_message('B')
+        this.write_message('B') !>
         // Execute the unnamed portal, all rows
         s.write_byte(0)
         s.write_u32_be(0)
-        this.write_message('E')
+        this.write_message('E') !>
         // Sync
-        this.write_message('S')
+        this.write_message('S') !>
     }
 
     // ParameterDescription, then RowDescription or NoData; returns the parameter count
@@ -240,10 +369,11 @@ extend Connection {
         this.recv() !>
         this.check_error() !>
         if this.msg_type != 't' : this.unexpected() !>
+        if this.reader.remaining().length < 2 : throw .protocol("Truncated ParameterDescription from the server")
         let param_count: uint = this.reader.read_u16_be()
         this.recv() !>
         this.check_error() !>
-        if this.msg_type == 'T' : this.read_row_description()
+        if this.msg_type == 'T' : this.read_row_description() !>
         else if this.msg_type != 'n' : this.unexpected() !>
         return param_count
     }
@@ -258,13 +388,26 @@ extend Connection {
     }
 
     // Queues Close messages for statements that fell out of the cache; returns how many
-    fn evict_statements(now: uint) uint {
+    fn evict_statements(now: uint) uint !Error {
         let ss = this.statements
-        if ss.length < this.statement_cache_size : return 0
+        let limit = this.statement_cache_size
         let s = this.sender
         let closed: uint = 0
-        // Statements not used for a while
-        let old = now - (3 * 1000 * 1000)
+        if limit == 0 {
+            if ss.length == 0 : return 0
+            each ss as stmt {
+                s.write_byte('S')
+                s.write(stmt.name)
+                s.write_byte(0)
+                this.write_message('C') !>
+                closed++
+            }
+            ss.clear()
+            return closed
+        }
+        if ss.length < limit : return 0
+        // Statements not used for a while (saturating subtraction avoids underflow when uptime < 3s)
+        let old: uint = now > (3 * 1000 * 1000) ? now - (3 * 1000 * 1000) : 0
         let remove = Array[String]{}
         each ss as stmt, key {
             if stmt.last_used < old : remove.append(key)
@@ -287,7 +430,7 @@ extend Connection {
             s.write_byte('S')
             s.write(stmt.name)
             s.write_byte(0)
-            this.write_message('C')
+            this.write_message('C') !>
             closed++
         }
         return closed
@@ -300,7 +443,7 @@ extend Connection {
             this.check_error() !>
             let t = this.msg_type
             if t == 'T' {
-                this.read_row_description()
+                this.read_row_description() !>
                 return true
             }
             if t == 'C' {
@@ -317,16 +460,18 @@ extend Connection {
         }
     }
 
-    fn read_row_description() {
+    fn read_row_description() !Error {
         let r = this.reader
         let names = this.column_names
         let types = this.column_types
         names.clear()
         types.clear()
+        if r.remaining().length < 2 : throw .protocol("Truncated RowDescription from the server")
         let count: uint = r.read_u16_be()
         let i: uint = 0
         while i++ < count {
             let name = r.read_cstring()
+            if r.remaining().length < 18 : throw .protocol("Truncated column descriptor in RowDescription")
             r.skip(4) // Table oid
             r.skip(2) // Column attribute number
             let type_oid: uint = r.read_u32_be()
@@ -347,9 +492,11 @@ extend Connection {
         let tag = this.reader.read_cstring()
         this.command_tag = tag
         // The row count is the last word of the tag: "INSERT 0 1", "UPDATE 3", "SELECT 5"
-        let parts = tag.split(" ")
-        let last = parts.get(parts.length - 1) !? ""
-        this.affected_rows = last.to_uint() !? 0
+        // Scan backwards in place to avoid allocating split arrays/substrings
+        let end = tag.length
+        let start = end
+        while start > 0 && tag[start - 1] != ' ' : start--
+        this.affected_rows = start < end ? (tag.view(start, end - start).to_uint() !? 0) : 0
     }
 
     /// Fetches every remaining row.
@@ -409,6 +556,7 @@ extend Connection {
         let names = this.column_names
         let types = this.column_types
         let formats = this.column_formats
+        if r.remaining().length < 2 : throw .protocol("Truncated DataRow from the server")
         let count: uint = r.read_u16_be()
         if count != this.column_count : throw .protocol("The server sent a row with an unexpected number of columns")
         let i: uint = 0
@@ -417,13 +565,16 @@ extend Connection {
             let type = types.get(i) ! throw .protocol("Bug: Missing column type")
             let binary = (formats.get(i) !? FORMAT_TEXT) == FORMAT_BINARY
             i++
+            if r.remaining().length < 4 : throw .protocol("Truncated column header in DataRow")
             let len = r.read_u32_be()
             if len == u32.$max {
                 row.set(name, Value.null())
                 continue
             }
-            let field = r.remaining().view(0, len)
-            r.skip(len)
+            let ulen: uint = len
+            if ulen > r.remaining().length : throw .protocol("Truncated column payload in DataRow")
+            let field = r.remaining().view(0, ulen)
+            r.skip(ulen)
             row.set(name, decode_field(field, type, binary))
         }
     }
